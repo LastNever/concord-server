@@ -20,6 +20,14 @@ pub struct AppConfig {
     pub concord_bin_override: Option<String>,
     pub core_addr: String,
     pub worker_threads: usize,
+    /// Panel TLS mode: "off" (plain HTTP, e.g. behind a reverse proxy),
+    /// "self-signed" (generated + persisted automatically), or "file"
+    /// (operator-provided cert/key PEM paths). Native TLS means small VPSes
+    /// need no separate reverse proxy just to serve the panel over HTTPS.
+    pub panel_tls_mode: String,
+    pub panel_tls_domain: String,
+    pub panel_tls_cert: Option<PathBuf>,
+    pub panel_tls_key: Option<PathBuf>,
 }
 
 impl AppConfig {
@@ -83,6 +91,15 @@ impl AppConfig {
             .filter(|&n| (1..=16).contains(&n))
             .unwrap_or(2);
 
+        let panel_tls_mode = env_non_empty("CONCORD_PANEL_TLS")
+            .map(|v| v.to_ascii_lowercase())
+            .filter(|v| ["off", "self-signed", "file"].contains(&v.as_str()))
+            .unwrap_or_else(|| "off".to_string());
+        let panel_tls_domain =
+            env_non_empty("CONCORD_PANEL_TLS_DOMAIN").unwrap_or_default();
+        let panel_tls_cert = env_non_empty("CONCORD_PANEL_TLS_CERT").map(PathBuf::from);
+        let panel_tls_key = env_non_empty("CONCORD_PANEL_TLS_KEY").map(PathBuf::from);
+
         Self {
             version: version.to_string(),
             bind_host,
@@ -100,6 +117,10 @@ impl AppConfig {
             concord_bin_override,
             core_addr,
             worker_threads,
+            panel_tls_mode,
+            panel_tls_domain,
+            panel_tls_cert,
+            panel_tls_key,
         }
     }
 
@@ -128,6 +149,10 @@ impl AppConfig {
         } else {
             PathBuf::from("concord")
         }
+    }
+
+    pub fn panel_tls_enabled(&self) -> bool {
+        self.panel_tls_mode != "off"
     }
 
     pub fn bind_addr(&self) -> String {

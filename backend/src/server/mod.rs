@@ -192,7 +192,8 @@ async fn auth_login(
 
     state.auth.clear_failures(&client_ip);
     let token = state.auth.issue_session_token();
-    let is_https = headers
+    let is_https = state.cfg.panel_tls_enabled()
+        || headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("https"));

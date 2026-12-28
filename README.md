@@ -116,6 +116,9 @@ flowchart LR
 | `--data-dir <DIR>` | 数据、证书与持久化核心目录 | `/var/lib/concord-server` |
 | `--bbr` | 开启 BBR + fq + QUIC UDP 缓冲区调优 | 关闭 |
 | `--swap` | 无 Swap 时自动创建 512MB `/swapfile` | 关闭 |
+| `--tls <MODE>` | 面板原生 HTTPS：`self-signed`（自动生成自签证书）、`file`（自备证书）、`off`（明文 HTTP，走反代时用） | 首次安装 `self-signed`，升级保留原设置 |
+| `--tls-domain <DOMAIN>` | 自签证书域名（可选，没有域名用 IP 访问也可以） | 无 |
+| `--tls-cert <PATH>` / `--tls-key <PATH>` | `--tls file` 时的证书/私钥 PEM 路径 | 无 |
 | `--acme` | 安装 `acme.sh` 用于 ACME 证书申请与续签 | 关闭 |
 | `--protocols <LIST>` | 预创建节点协议（逗号分隔，如 `vless,hysteria2` 或 `none`） | 首次安装交互询问 |
 | `--enable-ipv6` | 为预创建协议统一额外创建同协议 IPv6 节点 | 首次安装交互询问一次 |
@@ -124,6 +127,8 @@ flowchart LR
 | `--mirror <URL>` | GitHub 下载镜像前缀 | 无 |
 
 重复执行安装脚本即可平滑升级，自动保留已有端口、路径、密码、节点和证书。
+
+> **面板 HTTPS**：面板原生支持 TLS，不需要为了 HTTPS 额外跑反向代理（小内存 VPS 友好）。首次安装默认自签 HTTPS（浏览器会警告一次）；有域名可用 `--tls-domain example.com` 让自签证书带域名，或用 `--tls file --tls-cert fullchain.pem --tls-key privkey.pem` 挂正式证书。已有反代的机器用 `--tls off` 保持明文 HTTP。
 
 ### 命令行管理 `concord-server`
 

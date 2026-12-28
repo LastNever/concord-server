@@ -34,6 +34,58 @@ fn main() {
     rt.block_on(async_main(cfg));
 }
 
+/// Resolve panel TLS cert/key PEM paths, generating+persisting a self-signed
+/// pair on first use. Returns None for plain HTTP mode.
+fn panel_tls_paths(cfg: &AppConfig) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    match cfg.panel_tls_mode.as_str() {
+        "file" => match (&cfg.panel_tls_cert, &cfg.panel_tls_key) {
+            (Some(c), Some(k)) => Some((c.clone(), k.clone())),
+            _ => {
+                error!("CONCORD_PANEL_TLS=file requires CONCORD_PANEL_TLS_CERT and CONCORD_PANEL_TLS_KEY");
+                std::process::exit(1);
+            }
+        },
+        "self-signed" => {
+            let dir = cfg.state_dir.join("panel-tls");
+            let cert_path = dir.join("cert.pem");
+            let key_path = dir.join("key.pem");
+            if !cert_path.is_file() || !key_path.is_file() {
+                let domain = if cfg.panel_tls_domain.is_empty() {
+                    "localhost".to_string()
+                } else {
+                    cfg.panel_tls_domain.clone()
+                };
+                let (cert_pem, key_pem) =
+                    match concord_serverd::crypto::generate_self_signed_cert(&domain) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            error!("failed to generate panel self-signed cert: {e}");
+                            std::process::exit(1);
+                        }
+                    };
+                if let Err(e) = std::fs::create_dir_all(&dir)
+                    .and_then(|_| std::fs::write(&cert_path, cert_pem))
+                    .and_then(|_| std::fs::write(&key_path, key_pem))
+                {
+                    error!("failed to persist panel TLS cert: {e}");
+                    std::process::exit(1);
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &key_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                }
+                info!("Generated panel self-signed TLS cert for {domain} in {}", dir.display());
+            }
+            Some((cert_path, key_path))
+        }
+        _ => None,
+    }
+}
+
 async fn async_main(cfg: AppConfig) {
     let store = match Store::new(cfg.state_dir.clone()) {
         Ok(s) => Arc::new(s),
@@ -125,29 +177,56 @@ async fn async_main(cfg: AppConfig) {
     };
     let app = build_router(app_state);
 
-    let listener = match TcpListener::bind(&bind_addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            error!("failed to bind panel HTTP server on {bind_addr}: {e}");
-            core.close().await;
-            std::process::exit(1);
+    let scheme = if cfg.panel_tls_enabled() { "https" } else { "http" };
+    info!(
+        "Concord Server Panel listening on {scheme}://{}{} (version={}, workers={}, tls={})",
+        bind_addr, cfg.base_path, cfg.version, cfg.worker_threads, cfg.panel_tls_mode
+    );
+
+    let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
+    let res: std::io::Result<()> = match panel_tls_paths(&cfg) {
+        Some((cert_path, key_path)) => {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let tls_config =
+                match axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert_path, &key_path)
+                    .await
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        error!("failed to load panel TLS cert/key: {e}");
+                        core.close().await;
+                        std::process::exit(1);
+                    }
+                };
+            let addr: SocketAddr = match bind_addr.parse() {
+                Ok(a) => a,
+                Err(e) => {
+                    error!("invalid panel bind address {bind_addr}: {e}");
+                    core.close().await;
+                    std::process::exit(1);
+                }
+            };
+            axum_server::bind_rustls(addr, tls_config)
+                .serve(make_service)
+                .await
+        }
+        None => {
+            let listener = match TcpListener::bind(&bind_addr).await {
+                Ok(l) => l,
+                Err(e) => {
+                    error!("failed to bind panel HTTP server on {bind_addr}: {e}");
+                    core.close().await;
+                    std::process::exit(1);
+                }
+            };
+            axum::serve(listener, make_service)
+                .with_graceful_shutdown(shutdown_signal())
+                .await
         }
     };
 
-    info!(
-        "Concord Server Panel listening on http://{}{} (version={}, workers={})",
-        bind_addr, cfg.base_path, cfg.version, cfg.worker_threads
-    );
-
-    let res = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await;
-
     if let Err(e) = res {
-        error!("HTTP server error: {e}");
+        error!("panel server error: {e}");
     }
 
     core.close().await;

@@ -36,7 +36,9 @@ case "$cmd" in
       SECRET="$(tr -d ' \r\n' < "${DATA_DIR}/state/web_secret")"
     fi
     echo "Service : ${SERVICE_NAME} ($(systemctl is-active "$SERVICE_NAME" 2>/dev/null || echo inactive))"
-    echo "Listen  : http://${BIND}:${PORT}${PATH_PREFIX}"
+    TLS_MODE="$(read_env CONCORD_PANEL_TLS off)"
+    SCHEME="http"; [[ "$TLS_MODE" != "off" ]] && SCHEME="https"
+    echo "Listen  : ${SCHEME}://${BIND}:${PORT}${PATH_PREFIX} (panel TLS: ${TLS_MODE})"
     echo "Secret  : ${SECRET:-<not set>}"
     echo "Data    : ${DATA_DIR}"
     ;;
@@ -65,11 +67,11 @@ case "$cmd" in
     fi
     TARGET_VER="${2:-latest}"
     echo "Upgrading persisted Concord core in ${DATA_DIR}/bin (version=${TARGET_VER})..."
-    curl -fsSL -X POST \
+    curl -kfsSL -X POST \
       -H "Authorization: Bearer ${SECRET}" \
       -H "Content-Type: application/json" \
       -d "{\"version\":\"${TARGET_VER}\"}" \
-      "http://127.0.0.1:${PORT}${PATH_PREFIX}/api/core/upgrade"
+      "$( [[ "$(read_env CONCORD_PANEL_TLS off)" != "off" ]] && echo https || echo http )://127.0.0.1:${PORT}${PATH_PREFIX}/api/core/upgrade"
     echo ""
     ;;
   upgrade)

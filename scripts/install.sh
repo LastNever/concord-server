@@ -13,6 +13,11 @@ BIND_HOST="${CONCORD_SERVER_BIND:-}"
 BASE_PATH="${CONCORD_SERVER_PATH:-}"
 WEB_SECRET="${CONCORD_WEB_SECRET:-}"
 DATA_DIR="${CONCORD_DATA_DIR:-}"
+PANEL_TLS="${CONCORD_PANEL_TLS:-}"
+PANEL_TLS_DOMAIN="${CONCORD_PANEL_TLS_DOMAIN:-}"
+PANEL_TLS_CERT="${CONCORD_PANEL_TLS_CERT:-}"
+PANEL_TLS_KEY="${CONCORD_PANEL_TLS_KEY:-}"
+TLS_EXPLICIT=0
 PROXY="${CONCORD_PROXY:-}"
 MIRROR="${CONCORD_GITHUB_MIRROR:-}"
 
@@ -64,6 +69,12 @@ Options:
   --data-dir <DIR>       Persistent data directory (default: /var/lib/concord-server)
   --bbr                  Enable BBR + FQ + QUIC UDP buffer sysctl tuning (512MB VPS safe)
   --swap                 Create a 512MB swapfile if host RAM <= 1GB and swap is 0
+  --tls <MODE>           Panel native HTTPS: self-signed (default on fresh install),
+                         file (use --tls-cert/--tls-key), or off (plain HTTP behind
+                         a reverse proxy). No reverse proxy needed for HTTPS.
+  --tls-domain <DOMAIN>  Domain for the panel self-signed cert (optional; IP/localhost ok)
+  --tls-cert <PATH>      Panel TLS certificate PEM (with --tls file)
+  --tls-key <PATH>       Panel TLS private key PEM (with --tls file)
   --acme                 Install lightweight acme.sh for Let's Encrypt / ZeroSSL auto-renewal
   --protocols <LIST>     Pre-create inbounds (comma-separated: vless,hysteria2,tuic,anytls,trojan,shadowsocks or none)
   --enable-ipv6          Also create a paired IPv6 inbound for each selected protocol
@@ -88,6 +99,10 @@ while [[ $# -gt 0 ]]; do
     --data-dir)  [[ $# -ge 2 ]] || die "--data-dir requires a value"; DATA_DIR="$2"; DATA_DIR_EXPLICIT=1; shift 2 ;;
     --bbr)       ENABLE_BBR=1; shift ;;
     --swap)      ENABLE_SWAP=1; shift ;;
+    --tls)       [[ $# -ge 2 ]] || die "--tls requires a value"; PANEL_TLS="$2"; TLS_EXPLICIT=1; shift 2 ;;
+    --tls-domain) [[ $# -ge 2 ]] || die "--tls-domain requires a value"; PANEL_TLS_DOMAIN="$2"; shift 2 ;;
+    --tls-cert)  [[ $# -ge 2 ]] || die "--tls-cert requires a value"; PANEL_TLS_CERT="$2"; shift 2 ;;
+    --tls-key)   [[ $# -ge 2 ]] || die "--tls-key requires a value"; PANEL_TLS_KEY="$2"; shift 2 ;;
     --acme)      INSTALL_ACME=1; shift ;;
     --protocols) [[ $# -ge 2 ]] || die "--protocols requires a value"; INIT_PROTOCOLS="$2"; PROTOCOLS_EXPLICIT=1; shift 2 ;;
     --enable-ipv6) INIT_IPV6="1"; IPV6_EXPLICIT=1; shift ;;
@@ -225,10 +240,20 @@ EXISTING_PORT="$(read_env_key CONCORD_SERVER_PORT)"
 EXISTING_BIND="$(read_env_key CONCORD_SERVER_BIND)"
 EXISTING_PATH="$(read_env_key CONCORD_SERVER_PATH)"
 EXISTING_DIR="$(read_env_key CONCORD_DATA_DIR)"
+EXISTING_TLS="$(read_env_key CONCORD_PANEL_TLS)"
 
 [[ "$PORT_EXPLICIT" -eq 0 ]] && WEB_PORT="${EXISTING_PORT:-2053}"
 [[ "$BIND_EXPLICIT" -eq 0 ]] && BIND_HOST="${EXISTING_BIND:-0.0.0.0}"
 [[ "$DATA_DIR_EXPLICIT" -eq 0 ]] && DATA_DIR="${EXISTING_DIR:-/var/lib/concord-server}"
+# Fresh installs default to native self-signed HTTPS (no reverse proxy needed);
+# upgrades keep whatever the existing env says (unset = plain HTTP, unchanged).
+if [[ "$TLS_EXPLICIT" -eq 0 && -z "$PANEL_TLS" ]]; then
+  if [[ "$IS_UPGRADE" -eq 1 ]]; then PANEL_TLS="${EXISTING_TLS:-off}"; else PANEL_TLS="self-signed"; fi
+fi
+case "$PANEL_TLS" in off|self-signed|file) ;; *) die "--tls must be off, self-signed or file" ;; esac
+if [[ "$PANEL_TLS" == "file" && ( -z "$PANEL_TLS_CERT" || -z "$PANEL_TLS_KEY" ) ]]; then
+  die "--tls file requires --tls-cert and --tls-key"
+fi
 
 if [[ "$PATH_EXPLICIT" -eq 0 ]]; then
   if [[ "$IS_UPGRADE" -eq 1 ]]; then
@@ -247,6 +272,10 @@ upsert_env_key CONCORD_DATA_DIR "$DATA_DIR"
 upsert_env_key CONCORD_SEED_DIR "${SHARE_DIR}/seed"
 upsert_env_key CONCORD_MUSL_DIR "${LIB_DIR}/musl"
 upsert_env_key CONCORD_SERVER_WORKERS "2"
+upsert_env_key CONCORD_PANEL_TLS "$PANEL_TLS"
+[[ -n "$PANEL_TLS_DOMAIN" ]] && upsert_env_key CONCORD_PANEL_TLS_DOMAIN "$PANEL_TLS_DOMAIN"
+[[ -n "$PANEL_TLS_CERT" ]] && upsert_env_key CONCORD_PANEL_TLS_CERT "$PANEL_TLS_CERT"
+[[ -n "$PANEL_TLS_KEY" ]] && upsert_env_key CONCORD_PANEL_TLS_KEY "$PANEL_TLS_KEY"
 if [[ "$SECRET_EXPLICIT" -eq 1 && -n "$WEB_SECRET" ]]; then
   upsert_env_key CONCORD_WEB_SECRET "$WEB_SECRET"
 fi
@@ -443,10 +472,11 @@ if [[ "$NO_START" -eq 0 && "$HAS_SYSTEMD" -eq 1 ]] && systemctl is-active --quie
     fi
     [[ -z "$INIT_IPV6" ]] && INIT_IPV6="0"
 
-    API_BASE="http://127.0.0.1:${WEB_PORT}${BASE_PATH}"
+    PANEL_SCHEME="http"; [[ "$PANEL_TLS" != "off" ]] && PANEL_SCHEME="https"
+    API_BASE="${PANEL_SCHEME}://127.0.0.1:${WEB_PORT}${BASE_PATH}"
     READY=0
     for _ in $(seq 1 20); do
-      if curl -fsS --max-time 2 "${API_BASE}/api/health" >/dev/null 2>&1; then
+      if curl -kfsS --max-time 2 "${API_BASE}/api/health" >/dev/null 2>&1; then
         READY=1
         break
       fi
@@ -583,7 +613,9 @@ fi
 echo ""
 echo "========================================================================="
 ok "Concord Server installation complete!"
-echo "  Panel URL   : http://${PUBLIC_IP}:${WEB_PORT}${BASE_PATH}/"
+PANEL_SCHEME="http"; [[ "$PANEL_TLS" != "off" ]] && PANEL_SCHEME="https"
+echo "  Panel URL   : ${PANEL_SCHEME}://${PUBLIC_IP}:${WEB_PORT}${BASE_PATH}/"
+[[ "$PANEL_TLS" == "self-signed" ]] && echo "  TLS Note    : Self-signed cert; browser will warn once — or set --tls-domain / use --tls file with a real cert."
 if [[ "$BIND_HOST" == "127.0.0.1" ]]; then
   echo "  SSH Tunnel  : ssh -N -L ${WEB_PORT}:127.0.0.1:${WEB_PORT} root@${PUBLIC_IP}"
 else

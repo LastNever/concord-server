@@ -33,7 +33,7 @@ RUN set -eux; \
         if [ "${BUILDARCH}" != "amd64" ]; then apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu; fi ;; \
       arm64) \
         rustup target add aarch64-unknown-linux-musl; \
-        apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu ;; \
+        apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross ;; \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     rm -rf /var/lib/apt/lists/*
@@ -51,6 +51,8 @@ RUN set -eux; \
     if [ "${TARGETARCH}" = "arm64" ]; then \
       export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc; \
       export CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc; \
+      export AR_aarch64_unknown_linux_musl=aarch64-linux-gnu-ar; \
+      export CFLAGS_aarch64_unknown_linux_musl="-fno-stack-protector"; \
     fi; \
     cargo build --release --locked --target "${RUST_TARGET}"; \
     rm -rf src
@@ -68,6 +70,8 @@ RUN set -eux; \
     if [ "${TARGETARCH}" = "arm64" ]; then \
       export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc; \
       export CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc; \
+      export AR_aarch64_unknown_linux_musl=aarch64-linux-gnu-ar; \
+      export CFLAGS_aarch64_unknown_linux_musl="-fno-stack-protector"; \
     fi; \
     touch src/main.rs src/lib.rs; \
     APP_VERSION="${APP_VERSION}" cargo build --release --locked --target "${RUST_TARGET}"; \

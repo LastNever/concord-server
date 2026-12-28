@@ -146,7 +146,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
           if [ "${{ matrix.arch }}" = "arm64" ]; then
-            sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+            sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           fi
 
       - name: Build static concord-serverd (${{ matrix.arch }})
@@ -155,6 +155,8 @@ jobs:
           APP_VERSION: ${{ needs.resolve-version.outputs.app_version }}
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_musl: aarch64-linux-gnu-ar
+          CFLAGS_aarch64_unknown_linux_musl: "-fno-stack-protector"
         run: |
           cargo build --release --locked --target "${{ matrix.rust_target }}"
 

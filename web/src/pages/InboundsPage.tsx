@@ -3,6 +3,8 @@ import {
   Check,
   Copy,
   Edit3,
+  Globe,
+  Lock,
   Plus,
   Power,
   QrCode as QrIcon,
@@ -42,11 +44,13 @@ function makeEmptyInbound(protocol: ProtocolType): Inbound {
     remark: `${protocol.toUpperCase()}-Node`,
     protocol,
     enabled: true,
+    ipFamily: 'ipv4',
     listen: '0.0.0.0',
     port: protocol === 'vless' ? '443' : protocol === 'hysteria2' ? '8443' : '2083',
     portHopping: '',
     publicHost: '',
     tlsDomain: '',
+    tlsSni: '',
     tlsEnabled: ['hysteria2', 'tuic', 'anytls', 'trojan', 'naive'].includes(protocol),
     skipCertVerify: false,
     alpn: protocol === 'tuic' ? ['h3'] : [],
@@ -106,8 +110,14 @@ export function InboundsPage({ notify }: { notify: (msg: string, err?: boolean) 
   const { t, lang } = useI18n();
   const [inbounds, setInbounds] = useState<Inbound[]>([]);
   const [certs, setCerts] = useState<CertView[]>([]);
+  const [appliedCertDomain, setAppliedCertDomain] = useState('');
+  const [appliedDomain, setAppliedDomain] = useState('');
+  const [detectedIpv6, setDetectedIpv6] = useState('');
   const [editing, setEditing] = useState<Inbound | null>(null);
   const [isNew, setIsNew] = useState(false);
+  const [alsoIpv6, setAlsoIpv6] = useState(false);
+  const [ipv6Port, setIpv6Port] = useState('');
+  const [ipv6Host, setIpv6Host] = useState('');
   const [saving, setSaving] = useState(false);
   const [shareModal, setShareModal] = useState<{ title: string; exports: ClientExport[] } | null>(
     null
@@ -119,6 +129,9 @@ export function InboundsPage({ notify }: { notify: (msg: string, err?: boolean) 
     try {
       const [inbRes, certRes] = await Promise.all([api.listInbounds(), api.listCerts()]);
       setInbounds(inbRes.inbounds);
+      setAppliedCertDomain(inbRes.appliedCertDomain || '');
+      setAppliedDomain(inbRes.appliedDomain || '');
+      setDetectedIpv6(inbRes.detectedIpv6 || '');
       setCerts(certRes.certs);
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Load failed', true);
@@ -133,9 +146,16 @@ export function InboundsPage({ notify }: { notify: (msg: string, err?: boolean) 
     const draft = makeEmptyInbound(proto);
     const suffix = Math.floor(100 + Math.random() * 900);
     draft.name = `${proto}-${suffix}`;
-    if (certs.length > 0 && draft.tlsEnabled && !draft.reality?.enabled) {
-      draft.tlsDomain = certs[0].domain;
-      draft.skipCertVerify = Boolean(certs[0].info?.isSelfSigned);
+    if (draft.tlsEnabled && !draft.reality?.enabled) {
+      if (appliedCertDomain && appliedDomain) {
+        const appliedCert = certs.find((c) => c.domain === appliedCertDomain);
+        draft.tlsDomain = appliedCertDomain;
+        draft.tlsSni = appliedDomain;
+        draft.skipCertVerify = Boolean(appliedCert?.info?.isSelfSigned);
+      } else if (certs.length > 0) {
+        draft.tlsDomain = certs[0].domain;
+        draft.skipCertVerify = Boolean(certs[0].info?.isSelfSigned);
+      }
     }
     try {
       if (proto === 'vless') {
@@ -170,6 +190,10 @@ export function InboundsPage({ notify }: { notify: (msg: string, err?: boolean) 
     } catch {
       // allow manual entry if keygen fails
     }
+    setAlsoIpv6(false);
+    const basePortNum = parseInt(draft.port, 10);
+    setIpv6Port(Number.isFinite(basePortNum) ? String(basePortNum + 1) : '');
+    setIpv6Host(detectedIpv6);
     setIsNew(true);
     setEditing(draft);
   };
@@ -179,13 +203,24 @@ export function InboundsPage({ notify }: { notify: (msg: string, err?: boolean) 
     setSaving(true);
     try {
       const res = isNew
-        ? await api.createInbound(editing)
+        ? await api.createInbound(
+            editing,
+            alsoIpv6
+              ? { alsoIpv6: true, ipv6Port: ipv6Port.trim(), ipv6Host: ipv6Host.trim() }
+              : undefined
+          )
         : await api.updateInbound(editing.id, editing);
       if (res.firewall && (res.firewall.opened.length > 0 || res.firewall.closed.length > 0)) {
         setFwNotice(res.firewall);
       }
       if (res.reloadError) {
         notify(`Saved, but core reload reported: ${res.reloadError}`, true);
+      } else if (isNew && 'ipv6Inbound' in res && res.ipv6Inbound) {
+        notify(
+          lang === 'zh'
+            ? `已同时创建 IPv4 与 IPv6 两个同协议节点并生效`
+            : 'Created paired IPv4 & IPv6 inbounds and applied'
+        );
       } else {
         notify(lang === 'zh' ? '入站已保存并生效' : 'Inbound saved & applied');
       }
@@ -347,6 +382,15 @@ export function InboundsPage({ notify }: { notify: (msg: string, err?: boolean) 
                       {inb.protocol}
                       {inb.reality?.enabled ? ' · Reality' : ''}
                     </span>
+                    <span
+                      className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${
+                        inb.ipFamily === 'ipv6' || inb.listen.includes(':')
+                          ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300'
+                          : 'bg-[var(--bg-tonal)] text-[var(--text-muted)]'
+                      }`}
+                    >
+                      {inb.ipFamily === 'ipv6' || inb.listen.includes(':') ? 'IPv6' : 'IPv4'}
+                    </span>
                   </div>
                   <div className="text-xs text-[var(--text-muted)] font-mono mt-1.5 space-x-2">
                     <span>
@@ -357,7 +401,9 @@ export function InboundsPage({ notify }: { notify: (msg: string, err?: boolean) 
                         hop:{inb.portHopping}
                       </span>
                     )}
-                    {inb.tlsDomain && <span>SNI:{inb.tlsDomain}</span>}
+                    {(inb.tlsSni || inb.tlsDomain) && (
+                      <span>SNI:{inb.tlsSni || inb.tlsDomain}</span>
+                    )}
                     {inb.reality?.enabled && inb.reality.serverNames[0] && (
                       <span>SNI:{inb.reality.serverNames[0]}</span>
                     )}
@@ -467,19 +513,82 @@ export function InboundsPage({ notify }: { notify: (msg: string, err?: boolean) 
                 />
               </label>
               <label className="space-y-1 sm:col-span-2">
-                <span className="text-[var(--text-secondary)] font-medium">
+                <span className="text-[var(--text-secondary)] font-medium flex items-center gap-1.5">
                   {lang === 'zh'
-                    ? '自定义对外域名/IP（留空则使用全局公网地址）'
+                    ? '对外连接域名/IP（留空则使用全局公网地址）'
                     : 'External Host Override (optional)'}
+                  {appliedDomain && editing.ipFamily !== 'ipv6' && (
+                    <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                      <Lock className="w-3 h-3" />
+                      {lang === 'zh' ? '已由证书锁定' : 'Locked by Cert'}
+                    </span>
+                  )}
                 </span>
                 <input
-                  className="cs-input font-mono"
+                  className="cs-input font-mono disabled:opacity-70 disabled:cursor-not-allowed"
                   placeholder="node.example.com"
-                  value={editing.publicHost}
+                  disabled={Boolean(appliedDomain) && editing.ipFamily !== 'ipv6'}
+                  value={
+                    appliedDomain && editing.ipFamily !== 'ipv6'
+                      ? appliedDomain
+                      : editing.publicHost
+                  }
                   onChange={(e) => setEditing({ ...editing, publicHost: e.target.value })}
                 />
               </label>
             </div>
+
+            {/* Paired IPv6 Creation Toggle (only when creating a new inbound) */}
+            {isNew && (
+              <div className="cs-tonal p-4 space-y-3 text-xs">
+                <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={alsoIpv6}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setAlsoIpv6(next);
+                      if (next && !ipv6Port) {
+                        const n = parseInt(editing.port, 10);
+                        if (Number.isFinite(n)) setIpv6Port(String(n + 1));
+                      }
+                    }}
+                  />
+                  <Globe className="w-3.5 h-3.5 text-sky-500" />
+                  {lang === 'zh'
+                    ? '同时启用 IPv6（创建一个同协议的 IPv6 节点）'
+                    : 'Also enable IPv6 (create a paired IPv6 inbound with the same protocol)'}
+                </label>
+                {alsoIpv6 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                    <label className="space-y-1">
+                      <span>{lang === 'zh' ? 'IPv6 节点监听端口（自动错开）' : 'IPv6 Listen Port'}</span>
+                      <input
+                        className="cs-input font-mono"
+                        placeholder="自动分配"
+                        value={ipv6Port}
+                        onChange={(e) => setIpv6Port(e.target.value)}
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span>
+                        {lang === 'zh'
+                          ? 'IPv6 对外连接地址（自动探测本机公网 IPv6）'
+                          : 'IPv6 Public Address (auto-detected)'}
+                      </span>
+                      <input
+                        className="cs-input font-mono"
+                        placeholder={
+                          detectedIpv6 || (lang === 'zh' ? '未检测到全局 IPv6，可手动填写' : 'Optional IPv6 address')
+                        }
+                        value={ipv6Host}
+                        onChange={(e) => setIpv6Host(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Protocol-specific credentials */}
             {editing.protocol === 'shadowsocks' ? (
@@ -730,18 +839,26 @@ export function InboundsPage({ notify }: { notify: (msg: string, err?: boolean) 
             {/* TLS Certificate Selector */}
             {!editing.reality?.enabled && editing.protocol !== 'shadowsocks' && (
               <div className="cs-tonal p-4 space-y-3 text-xs">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between flex-wrap gap-2">
                   <label className="inline-flex items-center gap-2 font-semibold">
                     <input
                       type="checkbox"
                       checked={editing.tlsEnabled}
+                      disabled={Boolean(appliedDomain) && ['hysteria2', 'tuic', 'anytls', 'naive'].includes(editing.protocol)}
                       onChange={(e) => setEditing({ ...editing, tlsEnabled: e.target.checked })}
                     />
                     TLS Certificate
+                    {appliedDomain && appliedCertDomain && (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                        <Lock className="w-3 h-3" />
+                        {lang === 'zh' ? '已一键应用锁定' : 'Locked'}
+                      </span>
+                    )}
                   </label>
                   <label className="inline-flex items-center gap-1.5 text-[var(--text-muted)]">
                     <input
                       type="checkbox"
+                      disabled={Boolean(appliedDomain && appliedCertDomain)}
                       checked={editing.skipCertVerify}
                       onChange={(e) =>
                         setEditing({ ...editing, skipCertVerify: e.target.checked })
@@ -750,25 +867,33 @@ export function InboundsPage({ notify }: { notify: (msg: string, err?: boolean) 
                     skip-cert-verify (自签证书)
                   </label>
                 </div>
-                {editing.tlsEnabled && (
-                  <select
-                    className="cs-input font-mono"
-                    value={editing.tlsDomain}
-                    onChange={(e) => setEditing({ ...editing, tlsDomain: e.target.value })}
-                  >
-                    <option value="">
-                      {lang === 'zh'
-                        ? '-- 选择托管证书（或留空让 QUIC 自动临时自签）--'
-                        : '-- Select Managed Cert (or empty for auto self-signed on QUIC) --'}
-                    </option>
-                    {certs.map((c) => (
-                      <option key={c.domain} value={c.domain}>
-                        {c.domain} ({c.provider}
-                        {c.info ? `, ${c.info.daysRemaining}d` : ''})
+                {editing.tlsEnabled &&
+                  (appliedDomain && appliedCertDomain ? (
+                    <div className="cs-input font-mono bg-[var(--bg-surface)] opacity-80 flex items-center justify-between gap-2">
+                      <span className="truncate">
+                        SNI: {appliedDomain} ({lang === 'zh' ? '证书' : 'cert'}: {appliedCertDomain})
+                      </span>
+                      <Lock className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                    </div>
+                  ) : (
+                    <select
+                      className="cs-input font-mono"
+                      value={editing.tlsDomain}
+                      onChange={(e) => setEditing({ ...editing, tlsDomain: e.target.value })}
+                    >
+                      <option value="">
+                        {lang === 'zh'
+                          ? '-- 选择托管证书（或留空让 QUIC 自动临时自签）--'
+                          : '-- Select Managed Cert (or empty for auto self-signed on QUIC) --'}
                       </option>
-                    ))}
-                  </select>
-                )}
+                      {certs.map((c) => (
+                        <option key={c.domain} value={c.domain}>
+                          {c.domain} ({c.provider}
+                          {c.info ? `, ${c.info.daysRemaining}d` : ''})
+                        </option>
+                      ))}
+                    </select>
+                  ))}
               </div>
             )}
 

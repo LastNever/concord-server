@@ -95,6 +95,9 @@ pub struct Inbound {
     pub protocol: ProtocolType,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Address family label: "ipv4" (default) or "ipv6"
+    #[serde(default = "default_ip_family", rename = "ipFamily")]
+    pub ip_family: String,
     #[serde(default = "default_listen")]
     pub listen: String,
     /// Single port (e.g. "443") or port range (e.g. "20000-20010")
@@ -108,6 +111,9 @@ pub struct Inbound {
     /// Managed certificate domain name (maps to certs/<domain>/fullchain.pem inside concord home)
     #[serde(default, rename = "tlsDomain")]
     pub tls_domain: String,
+    /// Effective client TLS SNI / serverName (especially for wildcard certs where tlsDomain is the cert key)
+    #[serde(default, rename = "tlsSni")]
+    pub tls_sni: String,
     #[serde(default, rename = "tlsEnabled")]
     pub tls_enabled: bool,
     #[serde(default, rename = "skipCertVerify")]
@@ -273,6 +279,12 @@ pub struct ServerSettings {
     /// Public IP or primary domain used in generated share links & subscriptions
     #[serde(default, rename = "publicHost")]
     pub public_host: String,
+    /// Applied managed certificate key (ManagedCert.domain) when locked via one-click cert apply
+    #[serde(default, rename = "appliedCertDomain")]
+    pub applied_cert_domain: String,
+    /// Applied effective domain locked across panel, subscriptions, and TLS inbounds
+    #[serde(default, rename = "appliedDomain")]
+    pub applied_domain: String,
     #[serde(default = "default_log_level", rename = "logLevel")]
     pub log_level: String,
     #[serde(default = "default_true")]
@@ -284,6 +296,9 @@ pub struct ServerSettings {
     /// Automatically open/close host firewall ports when adding/toggling/deleting inbounds
     #[serde(default = "default_true", rename = "autoManageFirewall")]
     pub auto_manage_firewall: bool,
+    /// Automatically check and self-upgrade panel binary on native systemd installs (default: true)
+    #[serde(default = "default_true", rename = "autoUpdatePanel")]
+    pub auto_update_panel: bool,
     /// Automatically check and upgrade persisted Concord core from upstream releases
     #[serde(default, rename = "autoUpdateCore")]
     pub auto_update_core: bool,
@@ -302,11 +317,14 @@ impl Default for ServerSettings {
         Self {
             server_name: default_server_name(),
             public_host: String::new(),
+            applied_cert_domain: String::new(),
+            applied_domain: String::new(),
             log_level: default_log_level(),
             ipv6: true,
             sub_enabled: true,
             sub_token: default_sub_token(),
             auto_manage_firewall: true,
+            auto_update_panel: true,
             auto_update_core: false,
             auto_update_interval_hours: default_update_hours(),
             update_mirror: String::new(),
@@ -413,7 +431,7 @@ impl Store {
         guard.traffic.upload_bytes = guard.traffic.upload_bytes.saturating_add(up_delta);
         guard.traffic.download_bytes = guard.traffic.download_bytes.saturating_add(down_delta);
         guard.traffic.updated_at = Some(Utc::now());
-        let _ = atomic_write_json(&self.path, &*guard);
+        let _ = atomic_write_json(&self.path, &guard);
     }
 
     pub fn reset_traffic(&self) -> Result<(), String> {
@@ -450,6 +468,9 @@ fn default_true() -> bool {
 }
 fn default_listen() -> String {
     "0.0.0.0".to_string()
+}
+fn default_ip_family() -> String {
+    "ipv4".to_string()
 }
 fn default_server_name() -> String {
     "Concord Node".to_string()

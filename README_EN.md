@@ -51,10 +51,10 @@ curl -fsSL https://raw.githubusercontent.com/LastNever/concord-server/main/scrip
 ## Features
 
 - **Low Memory Footprint (~25 MiB Idle RSS)**: Full Rust stack (`concord-serverd` ~3.5 MiB + `concord-core` musl/jemalloc ~21.5 MiB) with a self-contained musl runtime that runs natively on Debian 11–13, Ubuntu 20.04–24.04, Alpine, and Rocky without glibc conflicts.
-- **Inbound Protocols**: VLESS + Reality (Vision / XHTTP / WS / gRPC), Hysteria2 (+ obfs + masquerade + UDP port hopping), TUIC v5, AnyTLS, Trojan, Shadowsocks 2022 (+ ShadowTLS v3), VMess, NaiveProxy — validated with `concord -t` before every hot reload.
+- **Inbound Protocols & Paired IPv6**: VLESS + Reality (Vision / XHTTP / WS / gRPC), Hysteria2 (+ obfs + masquerade + UDP port hopping), TUIC v5, AnyTLS, Trojan, Shadowsocks 2022 (+ ShadowTLS v3), VMess, NaiveProxy. One-click install interactively lets you pick initial protocols and a single global IPv6 toggle (or add later in UI); creating an inbound in the UI can also spawn a paired same-protocol IPv6 inbound.
 - **Automatic Host Firewall Sync**: Opens TCP/UDP ports (and UDP port-hopping NAT rules) automatically when adding/enabling an inbound, closes unused ports on delete/disable, and reminds you to sync cloud security groups.
-- **Flexible TLS Certificates**: Sync existing host certificate directories (e.g. 1Panel, Nginx, Caddy, Certbot) with hourly auto-sync, issue/auto-renew via `acme.sh` (DNS-01 / HTTP-01), generate ECDSA self-signed certs, or paste PEM manually.
-- **Decoupled Auto-Updates**: Concord core lives in `<data_dir>/bin/` with optional scheduled auto-updates or one-click upgrades (SHA256 verified + `concord -t` preflight + automatic rollback), plus panel self-update on systemd hosts.
+- **TLS Certificates & One-Click Domain Apply**: Separate Existing/Add tabs supporting local host directory sync (no redundant ACME auto-renew), ACME DNS-01/HTTP-01 auto-renewal, self-signed, and manual PEM. One-click Apply fills and locks the domain (with subdomain prefix prompt for wildcard certs) across panel settings, subscriptions, and all TLS inbounds.
+- **Decoupled Auto-Updates**: Panel auto-update is enabled by default on native systemd installs (SHA256 verified), and persisted Concord core in `<data_dir>/bin/` supports optional scheduled auto-updates or one-click upgrades with `concord -t` preflight and rollback.
 - **Subscriptions & QR Codes**: Local SVG QR codes, standard share URIs, Clash/Concord YAML snippets, and `/sub/<token>` endpoints.
 
 ---

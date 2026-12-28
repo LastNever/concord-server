@@ -404,17 +404,31 @@ fn attach_tcp_transport(m: &mut Mapping, inb: &Inbound, allow_xhttp: bool) {
     }
 }
 
-/// Export share URI + Clash/Concord proxy YAML entries for an inbound.
-pub fn export_inbound_clients(inb: &Inbound, default_host: &str) -> Vec<ClientExport> {
-    let host = if !inb.public_host.trim().is_empty() {
+fn effective_tls_sni(inb: &Inbound) -> &str {
+    if !inb.tls_sni.trim().is_empty() {
+        inb.tls_sni.trim()
+    } else {
+        inb.tls_domain.trim()
+    }
+}
+
+fn effective_client_host<'a>(inb: &'a Inbound, default_host: &'a str) -> &'a str {
+    if !inb.public_host.trim().is_empty() {
         inb.public_host.trim()
+    } else if !inb.tls_sni.trim().is_empty() {
+        inb.tls_sni.trim()
     } else if !inb.tls_domain.trim().is_empty() && !inb.tls_domain.starts_with("self-") {
         inb.tls_domain.trim()
     } else if !default_host.trim().is_empty() {
         default_host.trim()
     } else {
         "YOUR_SERVER_IP"
-    };
+    }
+}
+
+/// Export share URI + Clash/Concord proxy YAML entries for an inbound.
+pub fn export_inbound_clients(inb: &Inbound, default_host: &str) -> Vec<ClientExport> {
+    let host = effective_client_host(inb, default_host);
 
     let primary_port = first_port(&inb.port);
     let label_base = if inb.remark.trim().is_empty() {
@@ -478,15 +492,7 @@ pub fn build_clash_subscription(data: &StoreData, fallback_host: &str) -> String
         if !inb.enabled {
             continue;
         }
-        let host = if !inb.public_host.trim().is_empty() {
-            inb.public_host.trim()
-        } else if !inb.tls_domain.trim().is_empty() && !inb.tls_domain.starts_with("self-") {
-            inb.tls_domain.trim()
-        } else if !default_host.trim().is_empty() {
-            default_host.trim()
-        } else {
-            "YOUR_SERVER_IP"
-        };
+        let host = effective_client_host(inb, default_host);
         let port = first_port(&inb.port);
         let label = if inb.remark.trim().is_empty() {
             inb.name.trim()
@@ -636,16 +642,18 @@ fn build_user_uri(
                 }
             } else if inb.tls_enabled {
                 q.push(("security", "tls".to_string()));
-                if !inb.tls_domain.is_empty() {
-                    q.push(("sni", inb.tls_domain.clone()));
+                let sni = effective_tls_sni(inb);
+                if !sni.is_empty() {
+                    q.push(("sni", sni.to_string()));
                 }
             }
             format!("vless://{}@{h}:{port}?{}#{}", enc(&u.uuid), join_query(&q), enc(label))
         }
         ProtocolType::Hysteria2 => {
             let mut q = Vec::new();
-            if !inb.tls_domain.is_empty() {
-                q.push(("sni", inb.tls_domain.clone()));
+            let sni = effective_tls_sni(inb);
+            if !sni.is_empty() {
+                q.push(("sni", sni.to_string()));
             }
             if inb.skip_cert_verify {
                 q.push(("insecure", "1".to_string()));
@@ -683,8 +691,9 @@ fn build_user_uri(
                     },
                 ),
             ];
-            if !inb.tls_domain.is_empty() {
-                q.push(("sni", inb.tls_domain.clone()));
+            let sni = effective_tls_sni(inb);
+            if !sni.is_empty() {
+                q.push(("sni", sni.to_string()));
             }
             if inb.skip_cert_verify {
                 q.push(("allow_insecure", "1".to_string()));
@@ -699,8 +708,9 @@ fn build_user_uri(
         }
         ProtocolType::Anytls => {
             let mut q = Vec::new();
-            if !inb.tls_domain.is_empty() {
-                q.push(("sni", inb.tls_domain.clone()));
+            let sni = effective_tls_sni(inb);
+            if !sni.is_empty() {
+                q.push(("sni", sni.to_string()));
             }
             if inb.skip_cert_verify {
                 q.push(("insecure", "1".to_string()));
@@ -725,8 +735,11 @@ fn build_user_uri(
                         q.push(("sid", sid.clone()));
                     }
                 }
-            } else if !inb.tls_domain.is_empty() {
-                q.push(("sni", inb.tls_domain.clone()));
+            } else {
+                let sni = effective_tls_sni(inb);
+                if !sni.is_empty() {
+                    q.push(("sni", sni.to_string()));
+                }
             }
             if inb.transport == "ws" {
                 q.push(("type", "ws".to_string()));
@@ -748,6 +761,7 @@ fn build_user_uri(
                 "grpc" => "grpc",
                 _ => "tcp",
             };
+            let sni = effective_tls_sni(inb);
             let payload = serde_json::json!({
                 "v": "2",
                 "ps": label,
@@ -757,10 +771,10 @@ fn build_user_uri(
                 "aid": u.alter_id.to_string(),
                 "net": net,
                 "type": "none",
-                "host": inb.tls_domain,
+                "host": sni,
                 "path": if net == "ws" { &inb.ws_path } else if net == "grpc" { &inb.grpc_service_name } else { "" },
                 "tls": if inb.tls_enabled { "tls" } else { "" },
-                "sni": inb.tls_domain,
+                "sni": sni,
             });
             format!("vmess://{}", STANDARD.encode(payload.to_string()))
         }
@@ -830,8 +844,9 @@ fn build_clash_proxy_entry(
                 }
             } else if inb.tls_enabled {
                 m.insert(y_str("tls"), Value::Bool(true));
-                if !inb.tls_domain.is_empty() {
-                    m.insert(y_str("servername"), y_str(&inb.tls_domain));
+                let sni = effective_tls_sni(inb);
+                if !sni.is_empty() {
+                    m.insert(y_str("servername"), y_str(sni));
                 }
                 if inb.skip_cert_verify {
                     m.insert(y_str("skip-cert-verify"), Value::Bool(true));
@@ -846,8 +861,9 @@ fn build_clash_proxy_entry(
             if !inb.port_hopping.trim().is_empty() {
                 m.insert(y_str("ports"), y_str(inb.port_hopping.trim()));
             }
-            if !inb.tls_domain.is_empty() {
-                m.insert(y_str("sni"), y_str(&inb.tls_domain));
+            let sni = effective_tls_sni(inb);
+            if !sni.is_empty() {
+                m.insert(y_str("sni"), y_str(sni));
             }
             if inb.skip_cert_verify {
                 m.insert(y_str("skip-cert-verify"), Value::Bool(true));
@@ -868,8 +884,9 @@ fn build_clash_proxy_entry(
                 m.insert(y_str("uuid"), y_str(&u.uuid));
                 m.insert(y_str("password"), y_str(&u.password));
             }
-            if !inb.tls_domain.is_empty() {
-                m.insert(y_str("sni"), y_str(&inb.tls_domain));
+            let sni = effective_tls_sni(inb);
+            if !sni.is_empty() {
+                m.insert(y_str("sni"), y_str(sni));
             }
             if inb.skip_cert_verify {
                 m.insert(y_str("skip-cert-verify"), Value::Bool(true));
@@ -897,8 +914,9 @@ fn build_clash_proxy_entry(
                 m.insert(y_str("password"), y_str(&u.password));
             }
             m.insert(y_str("udp"), Value::Bool(true));
-            if !inb.tls_domain.is_empty() {
-                m.insert(y_str("sni"), y_str(&inb.tls_domain));
+            let sni = effective_tls_sni(inb);
+            if !sni.is_empty() {
+                m.insert(y_str("sni"), y_str(sni));
             }
             if inb.skip_cert_verify {
                 m.insert(y_str("skip-cert-verify"), Value::Bool(true));
@@ -910,8 +928,9 @@ fn build_clash_proxy_entry(
                 m.insert(y_str("password"), y_str(&u.password));
             }
             m.insert(y_str("udp"), Value::Bool(true));
-            if !inb.tls_domain.is_empty() {
-                m.insert(y_str("sni"), y_str(&inb.tls_domain));
+            let sni = effective_tls_sni(inb);
+            if !sni.is_empty() {
+                m.insert(y_str("sni"), y_str(sni));
             }
             if inb.skip_cert_verify {
                 m.insert(y_str("skip-cert-verify"), Value::Bool(true));
@@ -944,8 +963,9 @@ fn build_clash_proxy_entry(
             m.insert(y_str("cipher"), y_str("auto"));
             m.insert(y_str("udp"), Value::Bool(true));
             m.insert(y_str("tls"), Value::Bool(inb.tls_enabled));
-            if !inb.tls_domain.is_empty() {
-                m.insert(y_str("servername"), y_str(&inb.tls_domain));
+            let sni = effective_tls_sni(inb);
+            if !sni.is_empty() {
+                m.insert(y_str("servername"), y_str(sni));
             }
             attach_clash_transport(&mut m, inb);
         }
@@ -954,8 +974,9 @@ fn build_clash_proxy_entry(
                 m.insert(y_str("username"), y_str(&u.username));
                 m.insert(y_str("password"), y_str(&u.password));
             }
-            if !inb.tls_domain.is_empty() {
-                m.insert(y_str("sni"), y_str(&inb.tls_domain));
+            let sni = effective_tls_sni(inb);
+            if !sni.is_empty() {
+                m.insert(y_str("sni"), y_str(sni));
             }
             if inb.networks.iter().any(|n| n == "udp") {
                 m.insert(y_str("quic"), Value::Bool(true));
@@ -1056,11 +1077,13 @@ mod tests {
             remark: "US-GIA-Reality".into(),
             protocol: ProtocolType::Vless,
             enabled: true,
+            ip_family: "ipv4".into(),
             listen: "0.0.0.0".into(),
             port: "443".into(),
             port_hopping: String::new(),
             public_host: String::new(),
             tls_domain: String::new(),
+            tls_sni: String::new(),
             tls_enabled: false,
             skip_cert_verify: false,
             alpn: vec![],

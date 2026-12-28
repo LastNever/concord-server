@@ -92,7 +92,7 @@ pub struct PanelUpdateInfo {
 }
 
 /// Start background scheduler that checks for upstream Concord core updates
-/// when `settings.auto_update_core` is enabled.
+/// (`settings.auto_update_core`) and panel self-updates (`settings.auto_update_panel`, default true).
 pub fn start_core_auto_updater(core: Arc<CoreManager>, cfg: AppConfig, store: Arc<Store>) {
     tokio::spawn(async move {
         let mut elapsed_hours: u32 = 0;
@@ -102,7 +102,7 @@ pub fn start_core_auto_updater(core: Arc<CoreManager>, cfg: AppConfig, store: Ar
             interval.tick().await;
             elapsed_hours = elapsed_hours.saturating_add(1);
             let settings = store.snapshot().settings;
-            if !settings.auto_update_core {
+            if !settings.auto_update_core && !settings.auto_update_panel {
                 elapsed_hours = 0;
                 continue;
             }
@@ -112,25 +112,64 @@ pub fn start_core_auto_updater(core: Arc<CoreManager>, cfg: AppConfig, store: Ar
             }
             elapsed_hours = 0;
 
-            let cur_ver = core.status().concord_version;
-            match check_upstream_update(&cfg, &cur_ver, &settings.update_proxy, &settings.update_mirror).await {
-                Ok(info) if info.update_available => {
-                    info!(
-                        "Auto-update detected newer Concord core {} -> {}; upgrading...",
-                        info.current_version, info.latest_version
-                    );
-                    let req = CoreUpgradeRequest {
-                        version: info.latest_version,
-                        proxy: settings.update_proxy,
-                        mirror: settings.update_mirror,
-                    };
-                    match upgrade_core(&core, &cfg, req).await {
-                        Ok(res) => info!("Auto-upgraded Concord core to {}", res.new_version),
-                        Err(e) => warn!("Auto-upgrade of Concord core failed: {e}"),
+            if settings.auto_update_core {
+                let cur_ver = core.status().concord_version;
+                match check_upstream_update(
+                    &cfg,
+                    &cur_ver,
+                    &settings.update_proxy,
+                    &settings.update_mirror,
+                )
+                .await
+                {
+                    Ok(info) if info.update_available => {
+                        info!(
+                            "Auto-update detected newer Concord core {} -> {}; upgrading...",
+                            info.current_version, info.latest_version
+                        );
+                        let req = CoreUpgradeRequest {
+                            version: info.latest_version,
+                            proxy: settings.update_proxy.clone(),
+                            mirror: settings.update_mirror.clone(),
+                        };
+                        match upgrade_core(&core, &cfg, req).await {
+                            Ok(res) => info!("Auto-upgraded Concord core to {}", res.new_version),
+                            Err(e) => warn!("Auto-upgrade of Concord core failed: {e}"),
+                        }
                     }
+                    Ok(_) => {}
+                    Err(e) => warn!("Scheduled Concord core update check failed: {e}"),
                 }
-                Ok(_) => {}
-                Err(e) => warn!("Scheduled Concord core update check failed: {e}"),
+            }
+
+            if settings.auto_update_panel && can_self_upgrade_panel() {
+                match check_panel_update(&cfg, &settings.update_proxy, &settings.update_mirror)
+                    .await
+                {
+                    Ok(info)
+                        if info.update_available
+                            && is_newer_semver(&info.current_version, &info.latest_version) =>
+                    {
+                        info!(
+                            "Auto-update detected newer panel {} -> {}; upgrading and restarting...",
+                            info.current_version, info.latest_version
+                        );
+                        let req = CoreUpgradeRequest {
+                            version: info.latest_version,
+                            proxy: settings.update_proxy.clone(),
+                            mirror: settings.update_mirror.clone(),
+                        };
+                        match upgrade_panel(&cfg, req).await {
+                            Ok(res) => info!(
+                                "Auto-upgraded concord-server panel to {}; restart scheduled.",
+                                res.new_version
+                            ),
+                            Err(e) => warn!("Auto-upgrade of concord-server panel failed: {e}"),
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => warn!("Scheduled panel update check failed: {e}"),
+                }
             }
         }
     });
@@ -153,7 +192,7 @@ pub async fn check_panel_update(
     Ok(PanelUpdateInfo {
         current_version: cfg.version.clone(),
         latest_version: rel.tag_name.clone(),
-        update_available: !versions_match(&cfg.version, &rel.tag_name),
+        update_available: is_newer_semver(&cfg.version, &rel.tag_name),
         published_at: rel.published_at,
         release_url: rel.html_url,
         release_notes: rel.body.chars().take(4000).collect(),
@@ -724,6 +763,25 @@ fn extract_named_from_targz(bytes: &[u8], target_name: &str, dst_bin: &Path) -> 
     Err(format!("release tarball does not contain '{target_name}'"))
 }
 
+pub fn is_newer_semver(current: &str, latest: &str) -> bool {
+    let parse = |s: &str| -> Option<(u64, u64, u64)> {
+        let clean = s
+            .trim()
+            .trim_start_matches('v')
+            .split(['-', '+'])
+            .next()?;
+        let mut parts = clean.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        Some((major, minor, patch))
+    };
+    match (parse(current), parse(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => !versions_match(current, latest),
+    }
+}
+
 pub fn versions_match(current: &str, latest_tag: &str) -> bool {
     let norm = |s: &str| {
         s.trim()
@@ -765,5 +823,9 @@ mod tests {
         assert!(versions_match("concord v0.1.1+3", "v0.1.1+3"));
         assert!(!versions_match("v0.1.0+1", "v0.1.1+3"));
         assert!(!versions_match("unknown", "v0.1.1+3"));
+        assert!(is_newer_semver("v0.2.0", "v0.2.1"));
+        assert!(is_newer_semver("v0.2.0", "v0.3.0"));
+        assert!(!is_newer_semver("v0.2.1", "v0.2.0"));
+        assert!(!is_newer_semver("v0.2.0", "v0.2.0"));
     }
 }

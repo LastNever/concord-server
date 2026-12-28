@@ -65,15 +65,14 @@ curl -fsSL https://raw.githubusercontent.com/LastNever/concord-server/main/scrip
 
 ## 主要功能
 
-- **多协议入站管理**：支持 **VLESS + Reality (Vision / XHTTP / WS / gRPC)**、**Hysteria2 (QUIC / Obfs / Masquerade / 端口跳跃)**、**TUIC v5**、**AnyTLS**、**Trojan**、**Shadowsocks 2022 (+ ShadowTLS v3)**、**VMess**、**NaiveProxy**。内置纯 Rust X25519 Reality 密钥与 UUID / SS-2022 密钥生成，保存前自动执行 `concord -t` 预检并热重载。
+- **多协议入站与 IPv6 双节点**：支持 **VLESS + Reality (Vision / XHTTP / WS / gRPC)**、**Hysteria2 (QUIC / Obfs / Masquerade / 端口跳跃)**、**TUIC v5**、**AnyTLS**、**Trojan**、**Shadowsocks 2022 (+ ShadowTLS v3)**、**VMess**、**NaiveProxy**。一键安装时可直接交互选择初始化协议与是否统一启用 IPv6（或稍后在面板添加）；面板新增节点也支持勾选同时创建同协议 IPv6 节点。
 - **自动防火墙管理**：添加/启用节点时自动在宿主机防火墙（`ufw` / `firewalld` / `iptables`）放行对应 TCP/UDP 端口及 UDP 端口跳跃 NAT 规则；删除/停用节点时自动关闭不再被占用的端口，并提醒同步调整上游云平台安全组。
-- **灵活的 TLS 证书管理**：
-  - **关联本机已有证书目录**：直接填入 1Panel / Nginx / Caddy / Certbot 维护的证书路径（如 `/data/1panel/www/sites/<域名>/ssl/fullchain.pem`），后台每小时检测变动并自动同步至 Concord 目录热加载。
-  - **内置 ACME 申请与自动续签**：集成 `acme.sh`，支持 **DNS-01 API**（Cloudflare / AliDNS / DNSPod，无需开 80 端口）与 **HTTP-01**，到期前 30 天自动续签。
-  - 同时支持一键生成 **ECDSA 自签证书** 和手动粘贴 PEM。
+- **TLS 证书管理与一键应用**：
+  - 分为「已有证书」与「添加证书」双标签：支持关联本机已有证书目录（1Panel / Nginx / Caddy / Certbot，仅后台同步文件，不执行自动续期）、ACME DNS-01 / HTTP-01 自动续期、ECDSA 自签与手动导入。
+  - 支持**一键应用证书域名**：自动填入面板公网域名、订阅链接及所有需要证书的节点（泛域名证书可指定子域名前缀），并锁定各处域名避免误改。
 - **核心与面板解耦 & 自动更新**：
-  - Concord 核心持久化在 `<data_dir>/bin/`，无需重拉 Docker 镜像即可在面板内开启**核心后台自动更新**或手动一键更新（SHA256 校验 + `concord -t` 预检 + 启动失败自动回滚）。
-  - 原生 systemd 部署还支持面板自身在线检测与一键更新。
+  - 原生 systemd 部署**默认开启面板自动更新**（SHA256 校验 + 自动重启），可在设置页随时开关或调整周期。
+  - Concord 核心持久化在 `<data_dir>/bin/`，支持开启核心后台自动更新或手动一键热升级（SHA256 校验 + `concord -t` 预检 + 启动失败自动回滚）。
 - **网络加速与出口规则**：
   - 支持一键启用 **TCP BBR + fq + QUIC UDP 缓冲区调优**（按内存自动设定安全上限）。
   - 支持默认屏蔽私网回环（防 SSRF）与 SMTP 发信端口（25/465/587），并可配置上游 SOCKS5/HTTP 代理（如本机 Cloudflare WARP）按域名分流。
@@ -118,6 +117,9 @@ flowchart LR
 | `--bbr` | 开启 BBR + fq + QUIC UDP 缓冲区调优 | 关闭 |
 | `--swap` | 无 Swap 时自动创建 512MB `/swapfile` | 关闭 |
 | `--acme` | 安装 `acme.sh` 用于 ACME 证书申请与续签 | 关闭 |
+| `--protocols <LIST>` | 预创建节点协议（逗号分隔，如 `vless,hysteria2` 或 `none`） | 首次安装交互询问 |
+| `--enable-ipv6` | 为预创建协议统一额外创建同协议 IPv6 节点 | 首次安装交互询问一次 |
+| `--non-interactive` | 跳过交互提示，适合自动化脚本 | 关闭 |
 | `--proxy <URL>` | 安装过程使用的下载代理 | 无 |
 | `--mirror <URL>` | GitHub 下载镜像前缀 | 无 |
 

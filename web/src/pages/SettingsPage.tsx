@@ -5,6 +5,7 @@ import {
   Download,
   ExternalLink,
   KeyRound,
+  Lock,
   RefreshCw,
   RotateCcw,
   Save,
@@ -182,17 +183,31 @@ export function SettingsPage({ notify }: { notify: (msg: string, err?: boolean) 
             />
           </label>
           <label className="space-y-1">
-            <span>
+            <span className="flex items-center gap-1.5">
               {lang === 'zh'
                 ? '默认公网域名或 IP（用于分享链接与订阅）'
                 : 'Default Public Domain or IP'}
+              {settings.appliedDomain && (
+                <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                  <Lock className="w-3 h-3" />
+                  {lang === 'zh' ? '已由证书锁定' : 'Locked by Cert'}
+                </span>
+              )}
             </span>
             <input
-              className="cs-input font-mono"
+              className="cs-input font-mono disabled:opacity-70 disabled:cursor-not-allowed"
               placeholder="node.example.com"
-              value={settings.publicHost}
+              disabled={Boolean(settings.appliedDomain)}
+              value={settings.appliedDomain || settings.publicHost}
               onChange={(e) => setSettings({ ...settings, publicHost: e.target.value })}
             />
+            {settings.appliedDomain && (
+              <span className="text-[11px] text-[var(--text-muted)] block">
+                {lang === 'zh'
+                  ? '域名已由证书一键应用锁定，如需修改请前往「TLS 证书」页面重新应用或解除应用。'
+                  : 'Locked by certificate apply. Change or unapply on the TLS Certificates page.'}
+              </span>
+            )}
           </label>
           <label className="space-y-1">
             <span>{lang === 'zh' ? 'Concord 日志级别' : 'Concord Log Level'}</span>
@@ -258,20 +273,52 @@ export function SettingsPage({ notify }: { notify: (msg: string, err?: boolean) 
 
         {/* Auto-update schedule controls */}
         <div className="cs-tonal p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <label className="p-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-start gap-2.5 cursor-pointer">
               <input
                 type="checkbox"
+                className="mt-0.5"
+                checked={settings.autoUpdatePanel}
+                onChange={(e) => setSettings({ ...settings, autoUpdatePanel: e.target.checked })}
+              />
+              <div>
+                <div className="font-semibold">
+                  {lang === 'zh' ? '开启面板自动更新（默认开启）' : 'Auto-Update Panel (Default On)'}
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                  {lang === 'zh'
+                    ? '检测到新版本后自动校验 SHA256 并热替换重启（原生 systemd 部署生效）'
+                    : 'Automatically verifies SHA256 and restarts systemd service on new releases'}
+                </div>
+              </div>
+            </label>
+
+            <label className="p-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                className="mt-0.5"
                 checked={settings.autoUpdateCore}
                 onChange={(e) => setSettings({ ...settings, autoUpdateCore: e.target.checked })}
               />
-              {lang === 'zh'
-                ? '开启 Concord 核心后台自动更新'
-                : 'Enable Automatic Concord Core Updates'}
+              <div>
+                <div className="font-semibold">
+                  {lang === 'zh'
+                    ? '开启 Concord 核心后台自动更新'
+                    : 'Auto-Update Concord Core'}
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                  {lang === 'zh'
+                    ? '自动拉取上游新核心，执行 concord -t 预检并在失败时自动回滚'
+                    : 'Pulls upstream Concord core with preflight validation and rollback'}
+                </div>
+              </div>
             </label>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <div className="flex items-center gap-2">
               <span className="text-[var(--text-muted)]">
-                {lang === 'zh' ? '检查周期（小时）' : 'Interval (hours)'}
+                {lang === 'zh' ? '自动检查周期（小时）' : 'Check Interval (hours)'}
               </span>
               <input
                 type="number"
@@ -286,14 +333,14 @@ export function SettingsPage({ notify }: { notify: (msg: string, err?: boolean) 
                   })
                 }
               />
-              <button
-                disabled={saving}
-                onClick={saveGeneral}
-                className="px-3 py-1.5 rounded-lg font-semibold bg-[var(--accent)] text-white"
-              >
-                {lang === 'zh' ? '保存策略' : 'Save'}
-              </button>
             </div>
+            <button
+              disabled={saving}
+              onClick={saveGeneral}
+              className="px-3.5 py-1.5 rounded-lg font-semibold bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white"
+            >
+              {lang === 'zh' ? '保存更新策略' : 'Save Policy'}
+            </button>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

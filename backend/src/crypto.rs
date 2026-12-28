@@ -33,6 +33,10 @@ pub struct CertInfo {
     #[serde(rename = "isSelfSigned")]
     pub is_self_signed: bool,
     pub expired: bool,
+    #[serde(rename = "isWildcard")]
+    pub is_wildcard: bool,
+    #[serde(rename = "wildcardBase")]
+    pub wildcard_base: String,
 }
 
 /// Generate an X25519 keypair encoded in base64 RawURLEncoding (no padding),
@@ -177,6 +181,18 @@ pub fn inspect_cert_pem(cert_pem: &[u8]) -> Result<CertInfo, String> {
     let expired = now >= na_ts;
     let is_self_signed = cert.subject() == cert.issuer();
 
+    let wildcard_base = sans
+        .iter()
+        .find_map(|s| s.trim().strip_prefix("*.").map(|b| b.to_ascii_lowercase()))
+        .or_else(|| {
+            subject
+                .trim()
+                .strip_prefix("*.")
+                .map(|b| b.to_ascii_lowercase())
+        })
+        .unwrap_or_default();
+    let is_wildcard = !wildcard_base.is_empty();
+
     Ok(CertInfo {
         subject,
         issuer,
@@ -186,6 +202,8 @@ pub fn inspect_cert_pem(cert_pem: &[u8]) -> Result<CertInfo, String> {
         days_remaining,
         is_self_signed,
         expired,
+        is_wildcard,
+        wildcard_base,
     })
 }
 

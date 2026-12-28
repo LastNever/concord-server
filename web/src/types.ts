@@ -41,11 +41,13 @@ export interface Inbound {
   remark: string;
   protocol: ProtocolType;
   enabled: boolean;
+  ipFamily?: string;
   listen: string;
   port: string;
   portHopping: string;
   publicHost: string;
   tlsDomain: string;
+  tlsSni?: string;
   tlsEnabled: boolean;
   skipCertVerify: boolean;
   alpn: string[];
@@ -94,6 +96,8 @@ export interface CertInfo {
   daysRemaining: number;
   isSelfSigned: boolean;
   expired: boolean;
+  isWildcard?: boolean;
+  wildcardBase?: string;
 }
 
 export interface CertView {
@@ -162,6 +166,7 @@ export interface SystemMetrics {
   swapUsedBytes: number;
   netRxBytes: number;
   netTxBytes: number;
+  ipv6Addresses?: string[];
   isRoot: boolean;
   tuning: KernelTuningStatus;
 }
@@ -203,16 +208,21 @@ export interface OverviewResponse {
   webPort: number;
   serverName: string;
   publicHost: string;
+  appliedCertDomain?: string;
+  appliedDomain?: string;
 }
 
 export interface ServerSettings {
   serverName: string;
   publicHost: string;
+  appliedCertDomain: string;
+  appliedDomain: string;
   logLevel: string;
   ipv6: boolean;
   subEnabled: boolean;
   subToken: string;
   autoManageFirewall: boolean;
+  autoUpdatePanel: boolean;
   autoUpdateCore: boolean;
   autoUpdateIntervalHours: number;
   updateMirror: string;

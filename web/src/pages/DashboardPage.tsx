@@ -308,6 +308,11 @@ export function DashboardPage({
                 ? '安全路径：默认根路径（建议配置自定义路径或绑定 127.0.0.1）'
                 : 'Path: / (tip: use secret path or 127.0.0.1 bind)'}
             </span>
+            {data.appliedDomain && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-mono">
+                Domain: {data.appliedDomain}
+              </span>
+            )}
           </div>
         </div>
 

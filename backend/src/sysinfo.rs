@@ -31,6 +31,8 @@ pub struct SystemMetrics {
     pub net_rx_bytes: u64,
     #[serde(rename = "netTxBytes")]
     pub net_tx_bytes: u64,
+    #[serde(rename = "ipv6Addresses")]
+    pub ipv6_addresses: Vec<String>,
     #[serde(rename = "isRoot")]
     pub is_root: bool,
     pub tuning: KernelTuningStatus,
@@ -125,9 +127,69 @@ pub fn collect_metrics() -> SystemMetrics {
         swap_used_bytes: swap_used,
         net_rx_bytes: net_rx,
         net_tx_bytes: net_tx,
+        ipv6_addresses: detect_global_ipv6_addresses(),
         is_root: is_root_user(),
         tuning: read_kernel_tuning(),
     }
+}
+
+/// Detect global unicast IPv6 addresses directly from Linux `/proc/net/if_inet6`
+/// (zero external requests, skips loopback, link-local, ULA, and container bridge interfaces).
+pub fn detect_global_ipv6_addresses() -> Vec<String> {
+    let Ok(content) = fs::read_to_string("/proc/net/if_inet6") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let hex_ip = cols[0];
+        let scope = cols[3];
+        let iface = cols[5];
+        // 00 == global scope
+        if scope != "00" || hex_ip.len() != 32 {
+            continue;
+        }
+        if iface == "lo"
+            || iface.starts_with("docker")
+            || iface.starts_with("br-")
+            || iface.starts_with("veth")
+            || iface.starts_with("virbr")
+        {
+            continue;
+        }
+        let mut bytes = [0u8; 16];
+        let mut ok = true;
+        for i in 0..16 {
+            if let Ok(b) = u8::from_str_radix(&hex_ip[i * 2..i * 2 + 2], 16) {
+                bytes[i] = b;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let addr = std::net::Ipv6Addr::from(bytes);
+        let seg0 = addr.segments()[0];
+        // Exclude loopback, link-local (fe80::/10), ULA (fc00::/7), multicast (ff00::/8)
+        if addr.is_loopback()
+            || addr.is_unspecified()
+            || addr.is_multicast()
+            || (seg0 & 0xffc0) == 0xfe80
+            || (seg0 & 0xfe00) == 0xfc00
+        {
+            continue;
+        }
+        let s = addr.to_string();
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
 }
 
 pub fn read_kernel_tuning() -> KernelTuningStatus {

@@ -77,17 +77,34 @@ export const api = {
     }),
 
   overview: () => req<OverviewResponse>('/api/overview'),
-  listInbounds: () => req<{ inbounds: Inbound[]; publicHost: string }>('/api/inbounds'),
-  createInbound: (inb: Inbound) =>
+  listInbounds: () =>
     req<{
+      inbounds: Inbound[];
+      publicHost: string;
+      appliedCertDomain: string;
+      appliedDomain: string;
+      detectedIpv6: string;
+    }>('/api/inbounds'),
+  createInbound: (
+    inb: Inbound,
+    opts?: { alsoIpv6?: boolean; ipv6Port?: string; ipv6Host?: string }
+  ) => {
+    const params = new URLSearchParams();
+    if (opts?.alsoIpv6) params.set('alsoIpv6', 'true');
+    if (opts?.ipv6Port?.trim()) params.set('ipv6Port', opts.ipv6Port.trim());
+    if (opts?.ipv6Host?.trim()) params.set('ipv6Host', opts.ipv6Host.trim());
+    const qs = params.toString();
+    return req<{
       inbound: Inbound;
+      ipv6Inbound?: Inbound | null;
       reloaded: boolean;
       reloadError: string;
       firewall?: FirewallActionResult;
-    }>('/api/inbounds', {
+    }>(`/api/inbounds${qs ? `?${qs}` : ''}`, {
       method: 'POST',
       body: JSON.stringify(inb),
-    }),
+    });
+  },
   updateInbound: (id: string, inb: Inbound) =>
     req<{
       inbound: Inbound;
@@ -123,7 +140,13 @@ export const api = {
       body: JSON.stringify({ cipher, length }),
     }),
 
-  listCerts: () => req<{ certs: CertView[]; acmeAvailable: boolean }>('/api/certs'),
+  listCerts: () =>
+    req<{
+      certs: CertView[];
+      acmeAvailable: boolean;
+      appliedCertDomain: string;
+      appliedDomain: string;
+    }>('/api/certs'),
   issueAcme: (payload: {
     domain: string;
     mode: 'acme-http' | 'acme-dns';
@@ -137,7 +160,6 @@ export const api = {
     domain: string;
     sourceCertPath: string;
     sourceKeyPath: string;
-    autoRenew: boolean;
   }) =>
     req<{ cert: CertView }>('/api/certs/local-sync', {
       method: 'POST',
@@ -150,6 +172,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ domain }),
     }),
+  applyCert: (domain: string, prefix = '') =>
+    req<{
+      ok: boolean;
+      appliedCertDomain: string;
+      appliedDomain: string;
+      updatedInbounds: number;
+      reloaded: boolean;
+      reloadError: string;
+    }>(`/api/certs/${encodeURIComponent(domain)}/apply`, {
+      method: 'POST',
+      body: JSON.stringify({ prefix }),
+    }),
+  unapplyCert: () => req<{ ok: boolean }>('/api/certs/unapply', { method: 'POST' }),
   renewCert: (domain: string) =>
     req<{ cert: CertView }>(`/api/certs/${encodeURIComponent(domain)}/renew`, { method: 'POST' }),
   deleteCert: (domain: string) =>

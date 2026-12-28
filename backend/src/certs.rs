@@ -67,8 +67,6 @@ pub struct LocalSyncCertRequest {
     /// Host path to private key file (e.g. /data/1panel/www/sites/example.com/ssl/privkey.pem)
     #[serde(rename = "sourceKeyPath")]
     pub source_key_path: String,
-    #[serde(default = "default_true", rename = "autoRenew")]
-    pub auto_renew: bool,
 }
 
 pub struct CertManager {
@@ -94,7 +92,11 @@ impl CertManager {
             .collect()
     }
 
-    fn build_view(&self, meta: ManagedCert) -> CertView {
+    fn build_view(&self, mut meta: ManagedCert) -> CertView {
+        // Externally managed local-sync certificates are synced from disk, never ACME auto-renewed.
+        if meta.provider == "local-sync" {
+            meta.auto_renew = false;
+        }
         let dir = self.domain_dir(&meta.domain);
         let fullchain = dir.join("fullchain.pem");
         let privkey = dir.join("privkey.pem");
@@ -113,6 +115,18 @@ impl CertManager {
             exists,
             info,
         }
+    }
+
+    pub fn get(&self, domain_raw: &str) -> Result<CertView, String> {
+        let domain = sanitize_domain(domain_raw)?;
+        let meta = self
+            .store
+            .snapshot()
+            .certs
+            .into_iter()
+            .find(|c| c.domain == domain)
+            .ok_or_else(|| format!("certificate {domain} not found"))?;
+        Ok(self.build_view(meta))
     }
 
     pub fn save_manual(&self, req: UploadCertRequest) -> Result<CertView, String> {
@@ -195,7 +209,7 @@ impl CertManager {
             domain,
             provider: "local-sync".into(),
             dns_provider: String::new(),
-            auto_renew: req.auto_renew,
+            auto_renew: false,
             email: String::new(),
             source_cert_path: src_cert.to_string_lossy().to_string(),
             source_key_path: src_key.to_string_lossy().to_string(),
@@ -412,6 +426,10 @@ impl CertManager {
         }
         self.store.update(|d| {
             d.certs.retain(|c| c.domain != domain);
+            if d.settings.applied_cert_domain == domain {
+                d.settings.applied_cert_domain.clear();
+                d.settings.applied_domain.clear();
+            }
             Ok(())
         })
     }
@@ -431,7 +449,7 @@ impl CertManager {
                 let views = mgr.list();
 
                 for v in &views {
-                    if v.meta.provider == "local-sync" && v.meta.auto_renew {
+                    if v.meta.provider == "local-sync" {
                         match mgr.sync_local_cert(&v.meta.domain, false) {
                             Ok((_, true)) => {
                                 info!(
@@ -445,6 +463,7 @@ impl CertManager {
                     }
                 }
 
+                #[allow(clippy::manual_is_multiple_of)]
                 if tick_count % 12 == 0 {
                     for v in &views {
                         if !v.meta.auto_renew || !v.meta.provider.starts_with("acme-") {
@@ -551,6 +570,50 @@ impl CertManager {
     }
 }
 
+pub fn resolve_apply_domain(cert: &CertView, prefix: &str) -> Result<String, String> {
+    if !cert.exists {
+        return Err(format!("certificate files for {} are missing", cert.meta.domain));
+    }
+    if let Some(info) = &cert.info {
+        if info.is_wildcard && !info.wildcard_base.is_empty() {
+            let clean_prefix = prefix.trim().trim_matches('.').to_ascii_lowercase();
+            if clean_prefix.is_empty() {
+                return Err(format!(
+                    "wildcard certificate (*.{}) requires a subdomain prefix",
+                    info.wildcard_base
+                ));
+            }
+            if clean_prefix.contains('.') {
+                return Err(
+                    "wildcard certificates only match a single-level subdomain prefix (no dots)"
+                        .into(),
+                );
+            }
+            if clean_prefix.len() > 63
+                || clean_prefix.starts_with('-')
+                || clean_prefix.ends_with('-')
+                || !clean_prefix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                return Err(
+                    "invalid subdomain prefix: use letters, digits, and hyphens only".into(),
+                );
+            }
+            return Ok(format!("{clean_prefix}.{}", info.wildcard_base));
+        }
+        if let Some(san) = info
+            .sans
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .find(|s| !s.is_empty() && !s.starts_with("*."))
+        {
+            return Ok(san);
+        }
+    }
+    Ok(cert.meta.domain.clone())
+}
+
 pub fn sanitize_domain(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed.is_empty() || trimmed.len() > 253 {
@@ -581,12 +644,7 @@ fn find_acme_sh() -> Option<PathBuf> {
     if let Ok(home) = std::env::var("HOME") {
         candidates.insert(0, PathBuf::from(home).join(".acme.sh/acme.sh"));
     }
-    for c in candidates {
-        if c.is_file() {
-            return Some(c);
-        }
-    }
-    None
+    candidates.into_iter().find(|c| c.is_file())
 }
 
 fn default_ca() -> String {
@@ -600,4 +658,52 @@ fn default_true() -> bool {
 fn file_sha256(path: &Path) -> Option<Vec<u8>> {
     let bytes = fs::read(path).ok()?;
     Some(Sha256::digest(&bytes).to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::CertInfo;
+
+    #[test]
+    fn test_resolve_apply_domain_wildcard_and_single() {
+        let now = Utc::now();
+        let wc_view = CertView {
+            meta: ManagedCert {
+                domain: "example.com".into(),
+                provider: "local-sync".into(),
+                dns_provider: String::new(),
+                auto_renew: false,
+                email: String::new(),
+                source_cert_path: "/tmp/fullchain.pem".into(),
+                source_key_path: "/tmp/privkey.pem".into(),
+                created_at: now,
+                last_renewed_at: Some(now),
+                last_error: String::new(),
+            },
+            exists: true,
+            cert_path: "certs/example.com/fullchain.pem".into(),
+            key_path: "certs/example.com/privkey.pem".into(),
+            info: Some(CertInfo {
+                subject: "*.example.com".into(),
+                issuer: "Let's Encrypt".into(),
+                sans: vec!["*.example.com".into(), "example.com".into()],
+                not_before: Some(now),
+                not_after: Some(now),
+                days_remaining: 60,
+                is_self_signed: false,
+                expired: false,
+                is_wildcard: true,
+                wildcard_base: "example.com".into(),
+            }),
+        };
+
+        assert!(resolve_apply_domain(&wc_view, "").is_err());
+        assert!(resolve_apply_domain(&wc_view, "a.b").is_err());
+        assert!(resolve_apply_domain(&wc_view, "-bad").is_err());
+        assert_eq!(
+            resolve_apply_domain(&wc_view, "JP-01").unwrap(),
+            "jp-01.example.com"
+        );
+    }
 }

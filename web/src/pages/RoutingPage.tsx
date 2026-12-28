@@ -30,9 +30,10 @@ export function RoutingPage({ notify }: { notify: (msg: string, err?: boolean) =
 
   if (!settings) return null;
 
+  const effectiveHost = (settings.appliedDomain || settings.publicHost || '').trim();
   const baseOrigin =
-    settings.publicHost.trim() && !settings.publicHost.includes('://')
-      ? `${window.location.protocol}//${settings.publicHost.trim()}${
+    effectiveHost && !effectiveHost.includes('://')
+      ? `${window.location.protocol}//${effectiveHost}${
           window.location.port ? `:${window.location.port}` : ''
         }`
       : window.location.origin;
@@ -95,9 +96,14 @@ export function RoutingPage({ notify }: { notify: (msg: string, err?: boolean) =
       {/* Private Subscription Card */}
       <div className="cs-card p-5 space-y-4">
         <div className="flex items-center justify-between flex-wrap gap-2">
-          <h2 className="text-sm font-bold flex items-center gap-2">
+          <h2 className="text-sm font-bold flex items-center gap-2 flex-wrap">
             <Link2 className="w-4 h-4 text-[var(--accent)]" />
             {lang === 'zh' ? '订阅链接' : 'Subscription URL'}
+            {settings.appliedDomain && (
+              <span className="text-[11px] font-mono font-medium px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                {settings.appliedDomain}
+              </span>
+            )}
           </h2>
           <div className="flex items-center gap-3 text-xs">
             <label className="inline-flex items-center gap-1.5 font-medium">

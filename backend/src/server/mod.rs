@@ -16,20 +16,21 @@ use serde::Deserialize;
 
 use crate::auth::{generate_random_secret, AuthManager};
 use crate::certs::{
-    CertManager, IssueAcmeRequest, LocalSyncCertRequest, SelfSignedRequest, UploadCertRequest,
+    resolve_apply_domain, CertManager, IssueAcmeRequest, LocalSyncCertRequest, SelfSignedRequest,
+    UploadCertRequest,
 };
 use crate::config::AppConfig;
 use crate::core::CoreManager;
 use crate::crypto::{
     derive_reality_public_key, generate_reality_keypair, generate_ss2022_key, generate_uuid,
 };
-use crate::store::{new_id, Inbound, ServerSettings, Store, StoreData};
+use crate::store::{new_id, Inbound, ProtocolType, ServerSettings, Store, StoreData};
 use crate::synth::{
     build_base64_uri_subscription, build_clash_subscription, export_inbound_clients,
 };
 use crate::sysinfo::{
     apply_bbr_and_quic_tuning, apply_port_hopping_rules, build_firewall_guide, collect_metrics,
-    sync_inbound_firewall, FirewallActionResult,
+    detect_global_ipv6_addresses, sync_inbound_firewall, FirewallActionResult,
 };
 use crate::updater::{
     check_panel_update, check_upstream_update, upgrade_core, upgrade_panel, CoreUpgradeRequest,
@@ -63,6 +64,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/certs/local-sync", post(link_local_cert))
         .route("/api/certs/manual", post(upload_manual_cert))
         .route("/api/certs/self-signed", post(create_self_signed_cert))
+        .route("/api/certs/unapply", post(unapply_cert))
+        .route("/api/certs/{domain}/apply", post(apply_cert))
         .route("/api/certs/{domain}/renew", post(renew_cert))
         .route("/api/certs/{domain}", delete(delete_cert))
         .route("/api/system/metrics", get(get_metrics))
@@ -251,49 +254,129 @@ async fn get_overview(State(state): State<AppState>) -> impl IntoResponse {
         "webPort": state.cfg.web_port,
         "serverName": snap.settings.server_name,
         "publicHost": snap.settings.public_host,
+        "appliedCertDomain": snap.settings.applied_cert_domain,
+        "appliedDomain": snap.settings.applied_domain,
     }))
 }
 
 async fn list_inbounds(State(state): State<AppState>) -> impl IntoResponse {
     let snap = state.store.snapshot();
+    let detected_ipv6 = detect_global_ipv6_addresses()
+        .into_iter()
+        .next()
+        .unwrap_or_default();
     Json(serde_json::json!({
         "inbounds": snap.inbounds,
         "publicHost": snap.settings.public_host,
+        "appliedCertDomain": snap.settings.applied_cert_domain,
+        "appliedDomain": snap.settings.applied_domain,
+        "detectedIpv6": detected_ipv6,
     }))
+}
+
+#[derive(Deserialize, Default)]
+struct CreateInboundQuery {
+    #[serde(default, rename = "alsoIpv6")]
+    also_ipv6: bool,
+    #[serde(default, rename = "ipv6Port")]
+    ipv6_port: String,
+    #[serde(default, rename = "ipv6Host")]
+    ipv6_host: String,
 }
 
 async fn create_inbound(
     State(state): State<AppState>,
+    Query(q): Query<CreateInboundQuery>,
     Json(mut incoming): Json<Inbound>,
 ) -> Response {
     if let Err(e) = normalize_and_validate_inbound(&mut incoming) {
         return err_json(StatusCode::BAD_REQUEST, &e);
     }
+
+    let applied_self_signed = {
+        let s = state.store.snapshot().settings;
+        if !s.applied_cert_domain.is_empty() {
+            state
+                .certs
+                .get(&s.applied_cert_domain)
+                .ok()
+                .and_then(|v| v.info)
+                .is_some_and(|i| i.is_self_signed)
+        } else {
+            false
+        }
+    };
+
+    let detected_ipv6 = if q.also_ipv6 && q.ipv6_host.trim().is_empty() {
+        detect_global_ipv6_addresses()
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+    } else {
+        q.ipv6_host.trim().to_string()
+    };
+
     let now = Utc::now();
     incoming.id = new_id();
     incoming.created_at = now;
     incoming.updated_at = now;
 
-    let created = match state.store.update(|d| {
+    let (created, created_v6) = match state.store.update(|d| {
         if d.inbounds.iter().any(|i| i.name == incoming.name) {
             return Err(format!("inbound name '{}' already exists", incoming.name));
         }
+        enforce_applied_cert_on_inbound(&mut incoming, &d.settings, applied_self_signed);
         d.inbounds.push(incoming.clone());
-        Ok(incoming)
+
+        let mut v6_opt = None;
+        if q.also_ipv6 && incoming.ip_family != "ipv6" {
+            d.settings.ipv6 = true;
+            let v6_name = unique_inbound_name(&d.inbounds, &format!("{}-v6", incoming.name));
+            let v6_port = if !q.ipv6_port.trim().is_empty() {
+                q.ipv6_port.trim().to_string()
+            } else {
+                pick_next_free_port(&d.inbounds, &incoming.port)
+            };
+            let mut v6 = incoming.clone();
+            v6.id = new_id();
+            v6.name = v6_name;
+            v6.remark = if incoming.remark.trim().is_empty() {
+                format!("{}-IPv6", incoming.name)
+            } else {
+                format!("{}-IPv6", incoming.remark.trim())
+            };
+            v6.ip_family = "ipv6".into();
+            v6.listen = "::".into();
+            v6.port = v6_port;
+            v6.port_hopping = String::new();
+            v6.public_host = detected_ipv6.clone();
+            v6.created_at = now;
+            v6.updated_at = now;
+            enforce_applied_cert_on_inbound(&mut v6, &d.settings, applied_self_signed);
+            d.inbounds.push(v6.clone());
+            v6_opt = Some(v6);
+        }
+        Ok((incoming, v6_opt))
     }) {
-        Ok(i) => i,
+        Ok(pair) => pair,
         Err(e) => return err_json(StatusCode::BAD_REQUEST, &e),
     };
 
     let (check, reload_res) = state.core.apply_and_reload().await;
     let snap = state.store.snapshot();
     let firewall = if snap.settings.auto_manage_firewall {
-        sync_inbound_firewall(None, Some(&created), &snap.inbounds)
+        let mut fw = sync_inbound_firewall(None, Some(&created), &snap.inbounds);
+        if let Some(ref v6) = created_v6 {
+            let fw2 = sync_inbound_firewall(None, Some(v6), &snap.inbounds);
+            merge_firewall_results(&mut fw, fw2);
+        }
+        fw
     } else {
         FirewallActionResult::default()
     };
     Json(serde_json::json!({
         "inbound": created,
+        "ipv6Inbound": created_v6,
         "reloaded": reload_res.is_ok(),
         "reloadError": reload_res.err().unwrap_or_default(),
         "check": check,
@@ -310,6 +393,19 @@ async fn update_inbound(
     if let Err(e) = normalize_and_validate_inbound(&mut incoming) {
         return err_json(StatusCode::BAD_REQUEST, &e);
     }
+    let applied_self_signed = {
+        let s = state.store.snapshot().settings;
+        if !s.applied_cert_domain.is_empty() {
+            state
+                .certs
+                .get(&s.applied_cert_domain)
+                .ok()
+                .and_then(|v| v.info)
+                .is_some_and(|i| i.is_self_signed)
+        } else {
+            false
+        }
+    };
     let (previous, updated) = match state.store.update(|d| {
         if d.inbounds
             .iter()
@@ -317,14 +413,15 @@ async fn update_inbound(
         {
             return Err(format!("inbound name '{}' already exists", incoming.name));
         }
-        let Some(slot) = d.inbounds.iter_mut().find(|i| i.id == id) else {
+        let Some(idx) = d.inbounds.iter().position(|i| i.id == id) else {
             return Err("inbound not found".into());
         };
-        let prev = slot.clone();
-        incoming.id = slot.id.clone();
-        incoming.created_at = slot.created_at;
+        let prev = d.inbounds[idx].clone();
+        incoming.id = prev.id.clone();
+        incoming.created_at = prev.created_at;
         incoming.updated_at = Utc::now();
-        *slot = incoming.clone();
+        enforce_applied_cert_on_inbound(&mut incoming, &d.settings, applied_self_signed);
+        d.inbounds[idx] = incoming.clone();
         Ok((prev, incoming))
     }) {
         Ok(pair) => pair,
@@ -463,10 +560,82 @@ async fn gen_password(Json(req): Json<GenPassReq>) -> impl IntoResponse {
 }
 
 async fn list_certs(State(state): State<AppState>) -> impl IntoResponse {
+    let snap = state.store.snapshot();
     Json(serde_json::json!({
         "certs": state.certs.list(),
         "acmeAvailable": state.certs.acme_sh_available().is_some(),
+        "appliedCertDomain": snap.settings.applied_cert_domain,
+        "appliedDomain": snap.settings.applied_domain,
     }))
+}
+
+#[derive(Deserialize, Default)]
+struct ApplyCertReq {
+    #[serde(default)]
+    prefix: String,
+}
+
+async fn apply_cert(
+    State(state): State<AppState>,
+    Path(domain): Path<String>,
+    Json(req): Json<ApplyCertReq>,
+) -> Response {
+    let cert = match state.certs.get(&domain) {
+        Ok(v) => v,
+        Err(e) => return err_json(StatusCode::NOT_FOUND, &e),
+    };
+    let target_domain = match resolve_apply_domain(&cert, &req.prefix) {
+        Ok(d) => d,
+        Err(e) => return err_json(StatusCode::BAD_REQUEST, &e),
+    };
+    let is_self_signed = cert.info.as_ref().is_some_and(|i| i.is_self_signed);
+
+    let (settings, updated_inbounds) = match state.store.update(|d| {
+        d.settings.applied_cert_domain = cert.meta.domain.clone();
+        d.settings.applied_domain = target_domain.clone();
+        d.settings.public_host = target_domain.clone();
+
+        let mut count = 0usize;
+        let now = Utc::now();
+        for inb in &mut d.inbounds {
+            if apply_cert_fields_to_inbound(
+                inb,
+                &cert.meta.domain,
+                &target_domain,
+                is_self_signed,
+            ) {
+                inb.updated_at = now;
+                count += 1;
+            }
+        }
+        Ok((d.settings.clone(), count))
+    }) {
+        Ok(r) => r,
+        Err(e) => return err_json(StatusCode::BAD_REQUEST, &e),
+    };
+
+    let (check, reload_res) = state.core.apply_and_reload().await;
+    Json(serde_json::json!({
+        "ok": true,
+        "appliedCertDomain": settings.applied_cert_domain,
+        "appliedDomain": settings.applied_domain,
+        "updatedInbounds": updated_inbounds,
+        "reloaded": reload_res.is_ok(),
+        "reloadError": reload_res.err().unwrap_or_default(),
+        "check": check,
+    }))
+    .into_response()
+}
+
+async fn unapply_cert(State(state): State<AppState>) -> Response {
+    match state.store.update(|d| {
+        d.settings.applied_cert_domain.clear();
+        d.settings.applied_domain.clear();
+        Ok(())
+    }) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
 }
 
 async fn issue_acme_cert(
@@ -576,6 +745,12 @@ async fn update_settings(
         let mut next = incoming;
         if next.sub_token.trim().is_empty() {
             next.sub_token = d.settings.sub_token.clone();
+        }
+        // Keep applied certificate domain locked until explicitly unapplied on the Certs page
+        next.applied_cert_domain = d.settings.applied_cert_domain.clone();
+        next.applied_domain = d.settings.applied_domain.clone();
+        if !d.settings.applied_domain.is_empty() {
+            next.public_host = d.settings.applied_domain.clone();
         }
         d.settings = next.clone();
         Ok(next)
@@ -832,7 +1007,18 @@ fn normalize_and_validate_inbound(inb: &mut Inbound) -> Result<(), String> {
         return Err("inbound port is required".into());
     }
     if inb.listen.trim().is_empty() {
-        inb.listen = "0.0.0.0".into();
+        inb.listen = if inb.ip_family == "ipv6" {
+            "::".into()
+        } else {
+            "0.0.0.0".into()
+        };
+    }
+    if inb.ip_family.trim().is_empty() {
+        inb.ip_family = if inb.listen.contains(':') {
+            "ipv6".into()
+        } else {
+            "ipv4".into()
+        };
     }
     // Derive Reality public key automatically if private key is set but public key is missing
     if let Some(ref mut r) = inb.reality {
@@ -841,6 +1027,121 @@ fn normalize_and_validate_inbound(inb: &mut Inbound) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn inbound_needs_tls_cert(inb: &Inbound) -> bool {
+    if inb.reality.as_ref().is_some_and(|r| r.enabled) {
+        return false;
+    }
+    match inb.protocol {
+        ProtocolType::Hysteria2
+        | ProtocolType::Tuic
+        | ProtocolType::Anytls
+        | ProtocolType::Naive => true,
+        ProtocolType::Trojan | ProtocolType::Vless | ProtocolType::Vmess => inb.tls_enabled,
+        ProtocolType::Shadowsocks => false,
+    }
+}
+
+fn apply_cert_fields_to_inbound(
+    inb: &mut Inbound,
+    cert_key: &str,
+    applied_domain: &str,
+    is_self_signed: bool,
+) -> bool {
+    let mut changed = false;
+    // Keep IPv6-only node's explicit IPv6 address intact; for normal nodes clear per-node host override
+    // so share links inherit the locked global appliedDomain.
+    if inb.ip_family != "ipv6" && !inb.public_host.is_empty() {
+        inb.public_host.clear();
+        changed = true;
+    }
+    if inbound_needs_tls_cert(inb)
+        && (inb.tls_domain != cert_key
+            || inb.tls_sni != applied_domain
+            || !inb.tls_enabled
+            || inb.skip_cert_verify != is_self_signed)
+    {
+        inb.tls_enabled = true;
+        inb.tls_domain = cert_key.to_string();
+        inb.tls_sni = applied_domain.to_string();
+        inb.skip_cert_verify = is_self_signed;
+        changed = true;
+    }
+    changed
+}
+
+fn enforce_applied_cert_on_inbound(
+    inb: &mut Inbound,
+    settings: &ServerSettings,
+    is_self_signed: bool,
+) {
+    if settings.applied_domain.is_empty() || settings.applied_cert_domain.is_empty() {
+        return;
+    }
+    apply_cert_fields_to_inbound(
+        inb,
+        &settings.applied_cert_domain,
+        &settings.applied_domain,
+        is_self_signed,
+    );
+}
+
+fn unique_inbound_name(existing: &[Inbound], base: &str) -> String {
+    if !existing.iter().any(|i| i.name == base) {
+        return base.to_string();
+    }
+    for idx in 2..1000 {
+        let cand = format!("{base}-{idx}");
+        if !existing.iter().any(|i| i.name == cand) {
+            return cand;
+        }
+    }
+    format!("{base}-{}", new_id())
+}
+
+fn pick_next_free_port(existing: &[Inbound], base_port_str: &str) -> String {
+    let base = base_port_str
+        .split([',', '-', '/'])
+        .next()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(20443);
+    let mut candidate = if base >= 65500 { 20000 } else { base + 1 };
+    for _ in 0..5000 {
+        let s = candidate.to_string();
+        if !existing.iter().any(|i| i.port.trim() == s) {
+            return s;
+        }
+        candidate = if candidate >= 65500 {
+            20000
+        } else {
+            candidate + 1
+        };
+    }
+    (base.saturating_add(1)).to_string()
+}
+
+fn merge_firewall_results(dst: &mut FirewallActionResult, src: FirewallActionResult) {
+    dst.managed = dst.managed || src.managed;
+    if dst.backend.is_empty() {
+        dst.backend = src.backend;
+    }
+    for p in src.opened {
+        if !dst.opened.contains(&p) {
+            dst.opened.push(p);
+        }
+    }
+    for p in src.closed {
+        if !dst.closed.contains(&p) {
+            dst.closed.push(p);
+        }
+    }
+    for w in src.warnings {
+        if !dst.warnings.contains(&w) {
+            dst.warnings.push(w);
+        }
+    }
+    dst.cloud_hint = dst.cloud_hint || src.cloud_hint;
 }
 
 fn extract_request_host(headers: &HeaderMap) -> String {

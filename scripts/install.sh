@@ -287,8 +287,11 @@ fi
 if [[ "$INSTALL_ACME" -eq 1 ]]; then
   if [[ ! -x /root/.acme.sh/acme.sh ]]; then
     info "Installing acme.sh (lightweight ACME client for TLS auto-renewal)..."
-    curl "${CURL_ARGS[@]}" https://get.acme.sh | sh -s -- --nocron || warn "acme.sh installation failed; you can install it manually later."
-    ok "acme.sh installed (auto-renewal is managed natively by concord-serverd)."
+    if curl "${CURL_ARGS[@]}" https://get.acme.sh | HOME=/root sh -s email=concord@localhost; then
+      ok "acme.sh installed (/root/.acme.sh/acme.sh)."
+    else
+      warn "acme.sh installation failed; you can install it manually later."
+    fi
   else
     ok "acme.sh already installed."
   fi

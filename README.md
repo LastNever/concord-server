@@ -32,7 +32,6 @@
 
 **一条命令装好就能用，不提问、不配置。** 默认自签 HTTPS（无域名也能加密访问）、随机隐藏路径、20 位随机密码、自动放行防火墙；装完直接打印面板链接和下一步指引。详细配置之后在 Web 面板或 CLI 里改，不用重装：
 
-![Concord Server 面板](docs/screenshot-dashboard.png)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/LastNever/concord-server/main/scripts/install.sh | \

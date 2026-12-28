@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 112" width="460" height="112" fill="none">
+  <defs>
+    <linearGradient id="hexBg" x1="14" y1="14" x2="98" y2="98" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F6BED"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="titleGrad" x1="118" y1="20" x2="365" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F6BED"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+  </defs>
+  <rect x="14" y="14" width="84" height="84" rx="24" fill="url(#hexBg)"/>
+  <path d="M56 30L78 43V69L56 82L34 69V43L56 30Z" stroke="#FFFFFF" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M44 50H68M44 58H68M44 66H60" stroke="#FFFFFF" stroke-opacity="0.92" stroke-width="3.2" stroke-linecap="round"/>
+  <circle cx="67" cy="66" r="2.8" fill="#A7F3D0"/>
+  <text x="118" y="60" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="38" font-weight="800" letter-spacing="-0.8" fill="url(#titleGrad)">Concord</text>
+  <text x="280" y="60" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="21" font-weight="700" fill="#10B981">Server</text>
+  <text x="120" y="85" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="13" font-weight="500" fill="#64748B">Ultra-Lightweight Personal Rust Proxy Server &amp; Panel (512MB VPS Ready)</text>
+</svg>

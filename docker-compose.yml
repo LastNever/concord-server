@@ -1,0 +1,20 @@
+services:
+  concord-server:
+    image: ghcr.io/lastnever/concord-server:latest
+    container_name: concord-server
+    restart: unless-stopped
+    # Host network lets Concord bind inbound TCP/UDP ports & port ranges directly
+    # without Docker userland proxy RAM overhead (strongly recommended on 512MB VPS).
+    network_mode: host
+    environment:
+      TZ: Asia/Shanghai
+      CONCORD_SERVER_BIND: "0.0.0.0" # Change to 127.0.0.1 for SSH-tunnel-only panel access
+      CONCORD_SERVER_PORT: "2053"
+      CONCORD_SERVER_PATH: "/change-me-secret-path"
+      CONCORD_WEB_SECRET: "change-me-strong-secret"
+    volumes:
+      - ./data:/data
+    deploy:
+      resources:
+        limits:
+          memory: 256M

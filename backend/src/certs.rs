@@ -1,0 +1,461 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+use tracing::{info, warn};
+
+use crate::crypto::{generate_self_signed_cert, inspect_cert_pem, CertInfo};
+use crate::store::{ManagedCert, Store};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CertView {
+    #[serde(flatten)]
+    pub meta: ManagedCert,
+    pub exists: bool,
+    #[serde(rename = "certPath")]
+    pub cert_path: String,
+    #[serde(rename = "keyPath")]
+    pub key_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub info: Option<CertInfo>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct IssueAcmeRequest {
+    pub domain: String,
+    /// "acme-http" or "acme-dns"
+    pub mode: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default, rename = "dnsProvider")]
+    pub dns_provider: String,
+    #[serde(default, rename = "dnsEnv")]
+    pub dns_env: HashMap<String, String>,
+    #[serde(default = "default_ca")]
+    pub ca: String,
+    #[serde(default = "default_true", rename = "autoRenew")]
+    pub auto_renew: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UploadCertRequest {
+    pub domain: String,
+    #[serde(rename = "certPem")]
+    pub cert_pem: String,
+    #[serde(rename = "keyPem")]
+    pub key_pem: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SelfSignedRequest {
+    pub domain: String,
+}
+
+pub struct CertManager {
+    certs_dir: PathBuf,
+    store: Arc<Store>,
+}
+
+impl CertManager {
+    pub fn new(certs_dir: PathBuf, store: Arc<Store>) -> Result<Self, String> {
+        fs::create_dir_all(&certs_dir).map_err(|e| format!("create certs dir: {e}"))?;
+        Ok(Self { certs_dir, store })
+    }
+
+    pub fn acme_sh_available(&self) -> Option<PathBuf> {
+        find_acme_sh()
+    }
+
+    pub fn list(&self) -> Vec<CertView> {
+        let snap = self.store.snapshot();
+        snap.certs
+            .into_iter()
+            .map(|meta| self.build_view(meta))
+            .collect()
+    }
+
+    fn build_view(&self, meta: ManagedCert) -> CertView {
+        let dir = self.domain_dir(&meta.domain);
+        let fullchain = dir.join("fullchain.pem");
+        let privkey = dir.join("privkey.pem");
+        let exists = fullchain.exists() && privkey.exists();
+        let info = if exists {
+            fs::read(&fullchain)
+                .ok()
+                .and_then(|bytes| inspect_cert_pem(&bytes).ok())
+        } else {
+            None
+        };
+        CertView {
+            cert_path: format!("certs/{}/fullchain.pem", meta.domain),
+            key_path: format!("certs/{}/privkey.pem", meta.domain),
+            meta,
+            exists,
+            info,
+        }
+    }
+
+    pub fn save_manual(&self, req: UploadCertRequest) -> Result<CertView, String> {
+        let domain = sanitize_domain(&req.domain)?;
+        let info = inspect_cert_pem(req.cert_pem.as_bytes())?;
+        if !req.key_pem.contains("PRIVATE KEY") {
+            return Err("private key PEM does not appear to contain a PRIVATE KEY block".into());
+        }
+        self.write_pair(&domain, req.cert_pem.as_bytes(), req.key_pem.as_bytes())?;
+
+        let now = Utc::now();
+        let meta = ManagedCert {
+            domain: domain.clone(),
+            provider: "manual".into(),
+            dns_provider: String::new(),
+            auto_renew: false,
+            email: String::new(),
+            created_at: now,
+            last_renewed_at: Some(now),
+            last_error: String::new(),
+        };
+        self.upsert_meta(meta.clone())?;
+        let mut view = self.build_view(meta);
+        view.info = Some(info);
+        Ok(view)
+    }
+
+    pub fn create_self_signed(&self, req: SelfSignedRequest) -> Result<CertView, String> {
+        let domain = sanitize_domain(&req.domain)?;
+        let (cert_pem, key_pem) = generate_self_signed_cert(&domain)?;
+        self.write_pair(&domain, cert_pem.as_bytes(), key_pem.as_bytes())?;
+
+        let now = Utc::now();
+        let meta = ManagedCert {
+            domain,
+            provider: "self-signed".into(),
+            dns_provider: String::new(),
+            auto_renew: false,
+            email: String::new(),
+            created_at: now,
+            last_renewed_at: Some(now),
+            last_error: String::new(),
+        };
+        self.upsert_meta(meta.clone())?;
+        Ok(self.build_view(meta))
+    }
+
+    pub async fn issue_acme(&self, req: IssueAcmeRequest) -> Result<CertView, String> {
+        let domain = sanitize_domain(&req.domain)?;
+        let acme_bin = find_acme_sh().ok_or_else(|| {
+            "acme.sh is not installed. Run `curl https://get.acme.sh | sh` or re-run install.sh with `--acme`."
+                .to_string()
+        })?;
+
+        let ca = match req.ca.trim().to_ascii_lowercase().as_str() {
+            "zerossl" => "zerossl",
+            _ => "letsencrypt",
+        };
+
+        // Ensure CA server is configured
+        let mut reg = Command::new(&acme_bin);
+        reg.arg("--set-default-ca").arg("--server").arg(ca);
+        let _ = reg.output().await;
+
+        if !req.email.trim().is_empty() {
+            let mut acc = Command::new(&acme_bin);
+            acc.arg("--register-account")
+                .arg("-m")
+                .arg(req.email.trim())
+                .arg("--server")
+                .arg(ca);
+            let _ = acc.output().await;
+        }
+
+        let mut issue = Command::new(&acme_bin);
+        issue
+            .arg("--issue")
+            .arg("-d")
+            .arg(&domain)
+            .arg("--keylength")
+            .arg("ec-256")
+            .arg("--server")
+            .arg(ca)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let provider = if req.mode == "acme-dns" {
+            let dp = req.dns_provider.trim();
+            if dp.is_empty() {
+                return Err("dnsProvider is required for DNS-01 mode (e.g. dns_cf)".into());
+            }
+            issue.arg("--dns").arg(dp);
+            for (k, v) in &req.dns_env {
+                if !k.trim().is_empty() && !v.trim().is_empty() {
+                    issue.env(k.trim(), v.trim());
+                }
+            }
+            "acme-dns".to_string()
+        } else {
+            issue.arg("--standalone");
+            "acme-http".to_string()
+        };
+
+        let out = tokio::time::timeout(Duration::from_secs(180), issue.output())
+            .await
+            .map_err(|_| "acme.sh issuance timed out after 180s".to_string())?
+            .map_err(|e| format!("run acme.sh: {e}"))?;
+
+        if !out.status.success() {
+            // acme.sh returns exit code 2 if cert is already issued and valid
+            if out.status.code() != Some(2) {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                return Err(format!(
+                    "acme.sh failed ({}): {} {}",
+                    out.status,
+                    stderr.trim(),
+                    stdout.trim()
+                ));
+            }
+        }
+
+        // Install cert as real regular files inside concord_dir/certs/<domain>/
+        self.install_from_acme(&acme_bin, &domain).await?;
+
+        let now = Utc::now();
+        let meta = ManagedCert {
+            domain,
+            provider,
+            dns_provider: req.dns_provider,
+            auto_renew: req.auto_renew,
+            email: req.email,
+            created_at: now,
+            last_renewed_at: Some(now),
+            last_error: String::new(),
+        };
+        self.upsert_meta(meta.clone())?;
+        Ok(self.build_view(meta))
+    }
+
+    pub async fn renew(&self, domain_raw: &str) -> Result<CertView, String> {
+        let domain = sanitize_domain(domain_raw)?;
+        let acme_bin = find_acme_sh()
+            .ok_or_else(|| "acme.sh is not installed on this server".to_string())?;
+
+        let mut cmd = Command::new(&acme_bin);
+        cmd.arg("--renew")
+            .arg("-d")
+            .arg(&domain)
+            .arg("--ecc")
+            .arg("--force")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let out = tokio::time::timeout(Duration::from_secs(180), cmd.output())
+            .await
+            .map_err(|_| "acme.sh renew timed out".to_string())?
+            .map_err(|e| format!("run acme.sh renew: {e}"))?;
+
+        if !out.status.success() {
+            let err_msg = format!(
+                "{} {}",
+                String::from_utf8_lossy(&out.stderr).trim(),
+                String::from_utf8_lossy(&out.stdout).trim()
+            );
+            let _ = self.store.update(|d| {
+                if let Some(c) = d.certs.iter_mut().find(|c| c.domain == domain) {
+                    c.last_error = err_msg.clone();
+                }
+                Ok(())
+            });
+            return Err(format!("acme.sh renew failed: {err_msg}"));
+        }
+
+        self.install_from_acme(&acme_bin, &domain).await?;
+
+        let updated = self.store.update(|d| {
+            if let Some(c) = d.certs.iter_mut().find(|c| c.domain == domain) {
+                c.last_renewed_at = Some(Utc::now());
+                c.last_error.clear();
+                return Ok(c.clone());
+            }
+            Err(format!("certificate {domain} not found in store"))
+        })?;
+
+        Ok(self.build_view(updated))
+    }
+
+    pub fn delete(&self, domain_raw: &str) -> Result<(), String> {
+        let domain = sanitize_domain(domain_raw)?;
+        let dir = self.domain_dir(&domain);
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        self.store.update(|d| {
+            d.certs.retain(|c| c.domain != domain);
+            Ok(())
+        })
+    }
+
+    /// Background scheduler: checks once every 12 hours and auto-renews ACME certs
+    /// with fewer than 30 days remaining. Concord automatically hot-reloads the
+    /// updated PEM files inside its home dir with zero downtime.
+    pub fn start_auto_renewer(self: &Arc<Self>) {
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(12 * 3600));
+            interval.tick().await; // skip immediate tick on boot
+            loop {
+                interval.tick().await;
+                let views = mgr.list();
+                for v in views {
+                    if !v.meta.auto_renew || !v.meta.provider.starts_with("acme-") {
+                        continue;
+                    }
+                    let needs_renew = match &v.info {
+                        Some(info) => info.days_remaining <= 30 || info.expired,
+                        None => true,
+                    };
+                    if needs_renew {
+                        info!("Auto-renewing ACME certificate for {}...", v.meta.domain);
+                        if let Err(e) = mgr.renew(&v.meta.domain).await {
+                            warn!("Auto-renew failed for {}: {e}", v.meta.domain);
+                        } else {
+                            info!(
+                                "Certificate {} renewed and atomically installed into Concord home dir.",
+                                v.meta.domain
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    async fn install_from_acme(&self, acme_bin: &Path, domain: &str) -> Result<(), String> {
+        let dir = self.domain_dir(domain);
+        fs::create_dir_all(&dir).map_err(|e| format!("create cert domain dir: {e}"))?;
+
+        let tmp_cert = dir.join("fullchain.pem.new");
+        let tmp_key = dir.join("privkey.pem.new");
+        let final_cert = dir.join("fullchain.pem");
+        let final_key = dir.join("privkey.pem");
+
+        let out = Command::new(acme_bin)
+            .arg("--install-cert")
+            .arg("-d")
+            .arg(domain)
+            .arg("--ecc")
+            .arg("--fullchain-file")
+            .arg(&tmp_cert)
+            .arg("--key-file")
+            .arg(&tmp_key)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .map_err(|e| format!("acme.sh --install-cert: {e}"))?;
+
+        if !out.status.success() {
+            let _ = fs::remove_file(&tmp_cert);
+            let _ = fs::remove_file(&tmp_key);
+            return Err(format!(
+                "acme.sh --install-cert failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_key, fs::Permissions::from_mode(0o600));
+            let _ = fs::set_permissions(&tmp_cert, fs::Permissions::from_mode(0o644));
+        }
+        fs::rename(&tmp_cert, &final_cert).map_err(|e| format!("commit fullchain.pem: {e}"))?;
+        fs::rename(&tmp_key, &final_key).map_err(|e| format!("commit privkey.pem: {e}"))?;
+        Ok(())
+    }
+
+    fn write_pair(&self, domain: &str, cert_pem: &[u8], key_pem: &[u8]) -> Result<(), String> {
+        let dir = self.domain_dir(domain);
+        fs::create_dir_all(&dir).map_err(|e| format!("create domain cert dir: {e}"))?;
+        let cert_tmp = dir.join("fullchain.pem.tmp");
+        let key_tmp = dir.join("privkey.pem.tmp");
+        fs::write(&cert_tmp, cert_pem).map_err(|e| format!("write cert: {e}"))?;
+        fs::write(&key_tmp, key_pem).map_err(|e| format!("write key: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&cert_tmp, fs::Permissions::from_mode(0o644));
+            let _ = fs::set_permissions(&key_tmp, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&cert_tmp, dir.join("fullchain.pem"))
+            .map_err(|e| format!("commit fullchain.pem: {e}"))?;
+        fs::rename(&key_tmp, dir.join("privkey.pem"))
+            .map_err(|e| format!("commit privkey.pem: {e}"))?;
+        Ok(())
+    }
+
+    fn upsert_meta(&self, meta: ManagedCert) -> Result<(), String> {
+        self.store.update(|d| {
+            if let Some(existing) = d.certs.iter_mut().find(|c| c.domain == meta.domain) {
+                *existing = meta;
+            } else {
+                d.certs.push(meta);
+            }
+            Ok(())
+        })
+    }
+
+    fn domain_dir(&self, domain: &str) -> PathBuf {
+        self.certs_dir.join(domain)
+    }
+}
+
+pub fn sanitize_domain(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err("invalid domain name length".into());
+    }
+    if trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err("domain contains illegal path characters".into());
+    }
+    let valid = trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if !valid {
+        return Err("domain contains unsupported characters".into());
+    }
+    Ok(trimmed)
+}
+
+fn find_acme_sh() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = vec![
+        PathBuf::from("/root/.acme.sh/acme.sh"),
+        PathBuf::from("/usr/local/bin/acme.sh"),
+        PathBuf::from("/opt/acme.sh/acme.sh"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.insert(0, PathBuf::from(home).join(".acme.sh/acme.sh"));
+    }
+    for c in candidates {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn default_ca() -> String {
+    "letsencrypt".into()
+}
+
+fn default_true() -> bool {
+    true
+}

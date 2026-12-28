@@ -1,0 +1,12 @@
+.git
+.github
+data
+dist-native
+release-assets
+backend/target
+backend/assets/dist
+web/node_modules
+web/dist
+docs
+*.md
+!README.md

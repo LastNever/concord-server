@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  web:
+    name: Web UI Typecheck & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install -g pnpm@12
+      - working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+  rust:
+    name: Rust Backend Check & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      - working-directory: backend
+        run: |
+          mkdir -p assets/dist
+          printf '<!doctype html><html></html>\n' > assets/dist/index.html
+          cargo test --locked
+
+  scripts:
+    name: Shell Script Syntax Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          bash -n scripts/install.sh
+          bash -n scripts/concord-server-cli.sh
+          bash -n scripts/uninstall.sh

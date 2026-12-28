@@ -1,0 +1,282 @@
+name: Build & Publish Docker & Native Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      concord_version:
+        description: "Upstream concord-net/concord seed release tag (default: latest)"
+        required: false
+        default: "latest"
+        type: string
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  resolve-version:
+    name: Resolve App & Concord Core Versions
+    runs-on: ubuntu-latest
+    outputs:
+      concord_version: ${{ steps.resolve.outputs.concord_version }}
+      concord_tag: ${{ steps.resolve.outputs.concord_tag }}
+      app_version: ${{ steps.resolve.outputs.app_version }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve versions
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VER: ${{ inputs.concord_version }}
+        run: |
+          if [ -n "${INPUT_VER}" ] && [ "${INPUT_VER}" != "latest" ]; then
+            RAW_CORE_TAG="${INPUT_VER}"
+          else
+            RAW_CORE_TAG="$(curl -fsSL -H "User-Agent: concord-server-CI" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              https://api.github.com/repos/concord-net/concord/releases/latest | jq -r '.tag_name')"
+          fi
+          CORE_DOCKER_TAG="$(printf '%s' "${RAW_CORE_TAG}" | tr '+' '-')"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            APP_VER="${GITHUB_REF#refs/tags/}"
+          else
+            RAW_APP_VER="$(tr -d ' \r\n' < VERSION)"
+            APP_VER="v${RAW_APP_VER#v}"
+          fi
+
+          echo "concord_version=${RAW_CORE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "concord_tag=${CORE_DOCKER_TAG}" >> "$GITHUB_OUTPUT"
+          echo "app_version=${APP_VER}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${APP_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Mark build enabled
+        id: check
+        run: echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+  build-docker:
+    name: Build & Push Multi-Arch Docker Image
+    needs: resolve-version
+    if: needs.resolve-version.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/lastnever/concord-server:latest
+            ghcr.io/lastnever/concord-server:${{ needs.resolve-version.outputs.app_version }}
+            ghcr.io/lastnever/concord-server:core-${{ needs.resolve-version.outputs.concord_tag }}
+          build-args: |
+            CONCORD_VERSION=${{ needs.resolve-version.outputs.concord_version }}
+            APP_VERSION=${{ needs.resolve-version.outputs.app_version }}
+          secrets: |
+            github_token=${{ secrets.GITHUB_TOKEN }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  build-native:
+    name: Build Native Bundle (${{ matrix.arch }})
+    needs: resolve-version
+    if: needs.resolve-version.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            rust_target: x86_64-unknown-linux-musl
+            rust_arch: x86_64
+            docker_platform: linux/amd64
+            ld_name: ld-musl-x86_64.so.1
+          - arch: arm64
+            rust_target: aarch64-unknown-linux-musl
+            rust_arch: aarch64
+            docker_platform: linux/arm64
+            ld_name: ld-musl-aarch64.so.1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build Web UI
+        run: |
+          npm install -g pnpm@12
+          cd web
+          pnpm install --frozen-lockfile
+          pnpm run build
+          rm -rf ../backend/assets/dist && mkdir -p ../backend/assets/dist
+          cp -r dist/. ../backend/assets/dist/
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+          key: native-musl-${{ matrix.arch }}
+
+      - name: Install musl cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          fi
+
+      - name: Build static concord-serverd (${{ matrix.arch }})
+        working-directory: backend
+        env:
+          APP_VERSION: ${{ needs.resolve-version.outputs.app_version }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --locked --target "${{ matrix.rust_target }}"
+
+      - name: Package self-contained low-RSS native bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CONCORD_VERSION: ${{ needs.resolve-version.outputs.concord_version }}
+          ARCH: ${{ matrix.arch }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+          RUST_ARCH: ${{ matrix.rust_arch }}
+          DOCKER_PLATFORM: ${{ matrix.docker_platform }}
+          LD_NAME: ${{ matrix.ld_name }}
+        run: |
+          set -euxo pipefail
+          STAGE="dist-native/${ARCH}"
+          TMP_DL="$(mktemp -d)"
+          mkdir -p "${STAGE}/musl"
+
+          # 1. Static Rust control plane
+          install -m 0755 "backend/target/${RUST_TARGET}/release/concord-serverd" "${STAGE}/concord-serverd"
+
+          # 2. Official concord-net/concord musl build (with jemalloc low-RSS)
+          ENCODED_TAG="$(printf '%s' "${CONCORD_VERSION}" | sed 's/+/%2B/g')"
+          API_URL="https://api.github.com/repos/concord-net/concord/releases/tags/${ENCODED_TAG}"
+          CURL_OPTS="-fsSL --retry 5 --retry-delay 2"
+          curl ${CURL_OPTS} -H "User-Agent: concord-server-CI" -H "Authorization: Bearer ${GH_TOKEN}" "${API_URL}" -o "${TMP_DL}/release.json"
+
+          ASSET_NAME="$(jq -r --arg s "-${RUST_ARCH}-unknown-linux-musl.tar.gz" '.assets[] | select(.name | endswith($s)) | .name' "${TMP_DL}/release.json" | head -n1)"
+          ASSET_URL="$(jq -r --arg s "-${RUST_ARCH}-unknown-linux-musl.tar.gz" '.assets[] | select(.name | endswith($s)) | .browser_download_url' "${TMP_DL}/release.json" | head -n1)"
+          SUMS_URL="$(jq -r '.assets[] | select(.name == "SHA256SUMS") | .browser_download_url' "${TMP_DL}/release.json" | head -n1)"
+
+          curl ${CURL_OPTS} -L "${ASSET_URL}" -o "${TMP_DL}/${ASSET_NAME}"
+          curl ${CURL_OPTS} -L "${SUMS_URL}" -o "${TMP_DL}/SHA256SUMS"
+          (cd "${TMP_DL}" && grep -F "${ASSET_NAME}" SHA256SUMS | sha256sum -c -)
+          tar -xzf "${TMP_DL}/${ASSET_NAME}" -C "${TMP_DL}"
+
+          CONCORD_PATH="$(find "${TMP_DL}" -maxdepth 3 -type f -name 'concord' | head -n1)"
+          install -m 0755 "${CONCORD_PATH}" "${STAGE}/concord-core"
+          printf '%s\n' "${CONCORD_VERSION}" > "${STAGE}/concord-version"
+
+          # 3. Bundle tiny musl runtime libs from Alpine 3.21 (~2.5MB) so Concord musl+jemalloc
+          # runs natively on Debian 11/12/13, Ubuntu 20-24, Rocky, Alma, and Alpine with ZERO glibc deps!
+          docker run --rm --platform "${DOCKER_PLATFORM}" -v "$(pwd)/${STAGE}/musl:/out" alpine:3.21 sh -euxc "
+            apk add --no-cache libstdc++ libgcc
+            cp -L /lib/${LD_NAME} /out/${LD_NAME}
+            cp -L /usr/lib/libstdc++.so.6 /out/libstdc++.so.6
+            cp -L /usr/lib/libgcc_s.so.1 /out/libgcc_s.so.1
+          "
+
+          # 4. Helper CLI & uninstaller
+          install -m 0755 scripts/concord-server-cli.sh "${STAGE}/concord-server-cli.sh"
+          install -m 0755 scripts/uninstall.sh "${STAGE}/uninstall.sh"
+
+          mkdir -p release-assets
+          tar -C "${STAGE}" -czf "release-assets/concord-server-linux-${ARCH}.tar.gz" .
+          ls -lh "release-assets/concord-server-linux-${ARCH}.tar.gz"
+          rm -rf "${TMP_DL}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.arch }}
+          path: release-assets/concord-server-linux-${{ matrix.arch }}.tar.gz
+          retention-days: 5
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [resolve-version, build-native]
+    if: needs.resolve-version.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256SUMS & Publish Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.resolve-version.outputs.release_tag }}
+          CONCORD_VERSION: ${{ needs.resolve-version.outputs.concord_version }}
+        run: |
+          set -euxo pipefail
+          cd release-assets
+          sha256sum concord-server-linux-amd64.tar.gz concord-server-linux-arm64.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+          NOTES="$(cat <<EOF
+          ## concord-server ${RELEASE_TAG}
+
+          - **Control Plane**: \`concord-serverd\` ${RELEASE_TAG} (static Rust musl binary + embedded Web UI)
+          - **Proxy Core**: Official \`concord-net/concord\` \`${CONCORD_VERSION}\` (\`linux-musl\` with jemalloc low-RSS)
+          - **Distro Compatibility**: Self-contained musl runtime — runs natively on Debian 11/12/13, Ubuntu 20.04–24.04, Alpine, Rocky & AlmaLinux
+          - **Docker**: \`ghcr.io/lastnever/concord-server:${RELEASE_TAG}\` / \`latest\` (\`linux/amd64\`, \`linux/arm64\`)
+
+          ### One-Click Install (Recommended for 512MB VPS)
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/LastNever/concord-server/main/scripts/install.sh | sudo bash -s -- --bbr --swap --acme
+          \`\`\`
+          EOF
+          )"
+
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" \
+              concord-server-linux-amd64.tar.gz \
+              concord-server-linux-arm64.tar.gz \
+              SHA256SUMS \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber
+            gh release edit "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "concord-server ${RELEASE_TAG}" \
+              --notes "${NOTES}" \
+              --latest
+          else
+            gh release create "${RELEASE_TAG}" \
+              concord-server-linux-amd64.tar.gz \
+              concord-server-linux-arm64.tar.gz \
+              SHA256SUMS \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "concord-server ${RELEASE_TAG}" \
+              --notes "${NOTES}" \
+              --latest
+          fi

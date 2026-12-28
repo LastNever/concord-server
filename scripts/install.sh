@@ -70,7 +70,7 @@ Options:
   --bbr                  Enable BBR + FQ + QUIC UDP buffer sysctl tuning (512MB VPS safe)
   --swap                 Create a 512MB swapfile if host RAM <= 1GB and swap is 0
   --tls <MODE>           Panel native HTTPS: self-signed (default on fresh install),
-                         file (use --tls-cert/--tls-key), or off (plain HTTP behind
+                         file (use --tls-cert/--tls-key), cert (managed cert by --tls-domain, hot-reloaded on renewal/sync), or off (plain HTTP behind
                          a reverse proxy). No reverse proxy needed for HTTPS.
   --tls-domain <DOMAIN>  Domain for the panel self-signed cert (optional; IP/localhost ok)
   --tls-cert <PATH>      Panel TLS certificate PEM (with --tls file)
@@ -250,7 +250,7 @@ EXISTING_TLS="$(read_env_key CONCORD_PANEL_TLS)"
 if [[ "$TLS_EXPLICIT" -eq 0 && -z "$PANEL_TLS" ]]; then
   if [[ "$IS_UPGRADE" -eq 1 ]]; then PANEL_TLS="${EXISTING_TLS:-off}"; else PANEL_TLS="self-signed"; fi
 fi
-case "$PANEL_TLS" in off|self-signed|file) ;; *) die "--tls must be off, self-signed or file" ;; esac
+case "$PANEL_TLS" in off|self-signed|file|cert) ;; *) die "--tls must be off, self-signed, file or cert" ;; esac
 if [[ "$PANEL_TLS" == "file" && ( -z "$PANEL_TLS_CERT" || -z "$PANEL_TLS_KEY" ) ]]; then
   die "--tls file requires --tls-cert and --tls-key"
 fi

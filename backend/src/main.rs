@@ -38,6 +38,14 @@ fn main() {
 /// pair on first use. Returns None for plain HTTP mode.
 fn panel_tls_paths(cfg: &AppConfig) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     match cfg.panel_tls_mode.as_str() {
+        "cert" => {
+            if cfg.panel_tls_domain.is_empty() {
+                error!("CONCORD_PANEL_TLS=cert requires CONCORD_PANEL_TLS_DOMAIN");
+                std::process::exit(1);
+            }
+            let dir = cfg.certs_dir.join(&cfg.panel_tls_domain);
+            Some((dir.join("fullchain.pem"), dir.join("privkey.pem")))
+        }
         "file" => match (&cfg.panel_tls_cert, &cfg.panel_tls_key) {
             (Some(c), Some(k)) => Some((c.clone(), k.clone())),
             _ => {
@@ -198,6 +206,40 @@ async fn async_main(cfg: AppConfig) {
                         std::process::exit(1);
                     }
                 };
+            // Hot-reload cert/key when files change (ACME renewal, 1Panel
+            // local-sync, manual replacement) — no restart, no dropped panel.
+            {
+                let watch_cfg = tls_config.clone();
+                let (watch_cert, watch_key) = (cert_path.clone(), key_path.clone());
+                tokio::spawn(async move {
+                    let stamp = |p: &std::path::Path| {
+                        std::fs::metadata(p)
+                            .and_then(|m| m.modified())
+                            .ok()
+                    };
+                    let mut last = (stamp(&watch_cert), stamp(&watch_key));
+                    let mut interval = tokio::time::interval(Duration::from_secs(60));
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        let now = (stamp(&watch_cert), stamp(&watch_key));
+                        if now != last {
+                            match watch_cfg
+                                .reload_from_pem_file(&watch_cert, &watch_key)
+                                .await
+                            {
+                                Ok(()) => {
+                                    info!("Panel TLS certificate hot-reloaded from disk");
+                                    last = now;
+                                }
+                                Err(e) => {
+                                    warn!("Panel TLS hot-reload failed (keeping old cert): {e}");
+                                }
+                            }
+                        }
+                    }
+                });
+            }
             let addr: SocketAddr = match bind_addr.parse() {
                 Ok(a) => a,
                 Err(e) => {

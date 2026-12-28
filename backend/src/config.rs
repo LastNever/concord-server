@@ -21,8 +21,13 @@ pub struct AppConfig {
     pub core_addr: String,
     pub worker_threads: usize,
     /// Panel TLS mode: "off" (plain HTTP, e.g. behind a reverse proxy),
-    /// "self-signed" (generated + persisted automatically), or "file"
-    /// (operator-provided cert/key PEM paths). Native TLS means small VPSes
+    /// "self-signed" (generated + persisted automatically), "file"
+    /// (operator-provided cert/key PEM paths), or "cert" (a managed
+    /// certificate from the panel cert store, selected by
+    /// CONCORD_PANEL_TLS_DOMAIN — e.g. a 1Panel cert linked via local-sync).
+    /// Cert/key files are hot-reloaded when they change on disk, so ACME
+    /// renewal or external sync swaps in the new cert without a restart.
+    /// Native TLS means small VPSes
     /// need no separate reverse proxy just to serve the panel over HTTPS.
     pub panel_tls_mode: String,
     pub panel_tls_domain: String,
@@ -93,7 +98,7 @@ impl AppConfig {
 
         let panel_tls_mode = env_non_empty("CONCORD_PANEL_TLS")
             .map(|v| v.to_ascii_lowercase())
-            .filter(|v| ["off", "self-signed", "file"].contains(&v.as_str()))
+            .filter(|v| ["off", "self-signed", "file", "cert"].contains(&v.as_str()))
             .unwrap_or_else(|| "off".to_string());
         let panel_tls_domain =
             env_non_empty("CONCORD_PANEL_TLS_DOMAIN").unwrap_or_default();

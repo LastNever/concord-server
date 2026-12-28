@@ -316,8 +316,6 @@ pub async fn upgrade_core(
         Duration::from_secs(20),
         build_concord_command(cfg, &staged_bin)
             .arg("-t")
-            .arg("-d")
-            .arg(&cfg.concord_dir)
             .arg("-c")
             .arg(&preflight_cfg)
             .stdout(Stdio::piped())

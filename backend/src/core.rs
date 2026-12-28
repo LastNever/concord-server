@@ -202,8 +202,6 @@ impl CoreManager {
         let bin = self.cfg.active_core_binary();
         let run_future = updater::build_concord_command(&self.cfg, &bin)
             .arg("-t")
-            .arg("-d")
-            .arg(&self.cfg.concord_dir)
             .arg("-c")
             .arg(&tmp_path)
             .stdout(Stdio::piped())

@@ -43,6 +43,15 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub core: Arc<CoreManager>,
     pub certs: Arc<CertManager>,
+    /// Live panel TLS config for hot-switching certs without restart.
+    /// None when panel serves plain HTTP (reverse-proxy mode); switching
+    /// HTTP<->HTTPS then requires a restart (reported via API).
+    pub panel_tls_config: Option<axum_server::tls_rustls::RustlsConfig>,
+    /// Current panel cert/key paths, watched for hot-reload.
+    pub panel_tls_paths:
+        Arc<std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>>,
+    /// Effective panel TLS mode at startup (after env/store/default resolution)
+    pub panel_tls_effective_mode: String,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -73,6 +82,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/system/firewall", get(get_firewall))
         .route("/api/system/port-hopping", post(apply_port_hopping))
         .route("/api/settings", get(get_settings).put(update_settings))
+        .route("/api/panel-tls", get(get_panel_tls).put(update_panel_tls))
         .route("/api/settings/rotate-sub-token", post(rotate_sub_token))
         .route("/api/traffic/reset", post(reset_traffic))
         .route("/api/core/status", get(get_core_status))
@@ -192,7 +202,7 @@ async fn auth_login(
 
     state.auth.clear_failures(&client_ip);
     let token = state.auth.issue_session_token();
-    let is_https = state.cfg.panel_tls_enabled()
+    let is_https = state.panel_tls_effective_mode != "off"
         || headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
@@ -574,6 +584,14 @@ async fn list_certs(State(state): State<AppState>) -> impl IntoResponse {
 struct ApplyCertReq {
     #[serde(default)]
     prefix: String,
+    /// Also switch panel HTTPS to this cert (default true; ignored in
+    /// reverse-proxy/off mode where panel stays plain HTTP).
+    #[serde(default = "default_true")]
+    panel: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 async fn apply_cert(
@@ -591,7 +609,12 @@ async fn apply_cert(
     };
     let is_self_signed = cert.info.as_ref().is_some_and(|i| i.is_self_signed);
 
+    let want_panel = req.panel && state.panel_tls_effective_mode != "off";
     let (settings, updated_inbounds) = match state.store.update(|d| {
+        if want_panel {
+            d.settings.panel_tls_mode = "cert".to_string();
+            d.settings.panel_tls_domain = cert.meta.domain.clone();
+        }
         d.settings.applied_cert_domain = cert.meta.domain.clone();
         d.settings.applied_domain = target_domain.clone();
         d.settings.public_host = target_domain.clone();
@@ -615,9 +638,21 @@ async fn apply_cert(
         Err(e) => return err_json(StatusCode::BAD_REQUEST, &e),
     };
 
+    let mut panel_switched = false;
+    if want_panel {
+        if let Some(tls) = &state.panel_tls_config {
+            let dir = state.cfg.certs_dir.join(&cert.meta.domain);
+            let (cp, kp) = (dir.join("fullchain.pem"), dir.join("privkey.pem"));
+            if tls.reload_from_pem_file(&cp, &kp).await.is_ok() {
+                *state.panel_tls_paths.lock().unwrap() = Some((cp, kp));
+                panel_switched = true;
+            }
+        }
+    }
     let (check, reload_res) = state.core.apply_and_reload().await;
     Json(serde_json::json!({
         "ok": true,
+        "panelSwitched": panel_switched,
         "appliedCertDomain": settings.applied_cert_domain,
         "appliedDomain": settings.applied_domain,
         "updatedInbounds": updated_inbounds,
@@ -725,6 +760,79 @@ async fn apply_port_hopping(State(state): State<AppState>) -> Response {
         Ok(applied) => Json(serde_json::json!({ "ok": true, "applied": applied })).into_response(),
         Err(e) => err_json(StatusCode::BAD_REQUEST, &e),
     }
+}
+
+
+#[derive(Deserialize, Default)]
+struct PanelTlsReq {
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    domain: String,
+}
+
+async fn get_panel_tls(State(state): State<AppState>) -> impl IntoResponse {
+    let snap = state.store.snapshot();
+    let paths = state.panel_tls_paths.lock().unwrap().clone();
+    let cert_info = paths.as_ref().and_then(|(cp, _)| {
+        std::fs::read(cp)
+            .ok()
+            .and_then(|b| crate::crypto::inspect_cert_pem(&b).ok())
+    });
+    Json(serde_json::json!({
+        "effectiveMode": state.panel_tls_effective_mode,
+        "settingMode": snap.settings.panel_tls_mode,
+        "settingDomain": snap.settings.panel_tls_domain,
+        "envExplicit": state.cfg.panel_tls_env_explicit,
+        "appliedCertDomain": snap.settings.applied_cert_domain,
+        "appliedDomain": snap.settings.applied_domain,
+        "cert": cert_info,
+    }))
+}
+
+async fn update_panel_tls(
+    State(state): State<AppState>,
+    Json(req): Json<PanelTlsReq>,
+) -> Response {
+    let mode = req.mode.trim().to_ascii_lowercase();
+    if !["", "self-signed", "cert", "off"].contains(&mode.as_str()) {
+        return err_json(StatusCode::BAD_REQUEST, "mode must be '', self-signed, cert or off");
+    }
+    if mode == "cert" && req.domain.trim().is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "cert mode requires domain");
+    }
+    if let Err(e) = state.store.update(|d| {
+        d.settings.panel_tls_mode = mode.clone();
+        d.settings.panel_tls_domain = req.domain.trim().to_string();
+        Ok(())
+    }) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, &e);
+    }
+    // Hot-switch when already serving HTTPS and target is a cert we can load.
+    let mut switched = false;
+    let mut needs_restart = false;
+    if mode == "cert" {
+        if let Some(tls) = &state.panel_tls_config {
+            let dir = state.cfg.certs_dir.join(req.domain.trim());
+            let (cp, kp) = (dir.join("fullchain.pem"), dir.join("privkey.pem"));
+            if tls.reload_from_pem_file(&cp, &kp).await.is_ok() {
+                *state.panel_tls_paths.lock().unwrap() = Some((cp, kp));
+                switched = true;
+            } else {
+                needs_restart = true;
+            }
+        } else {
+            needs_restart = true;
+        }
+    } else if mode != state.panel_tls_effective_mode {
+        needs_restart = true;
+    }
+    Json(serde_json::json!({
+        "ok": true, "mode": mode, "switched": switched,
+        "needsRestart": needs_restart,
+        "envExplicit": state.cfg.panel_tls_env_explicit,
+    }))
+    .into_response()
 }
 
 async fn get_settings(State(state): State<AppState>) -> impl IntoResponse {

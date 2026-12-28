@@ -36,14 +36,29 @@ fn main() {
 
 /// Resolve panel TLS cert/key PEM paths, generating+persisting a self-signed
 /// pair on first use. Returns None for plain HTTP mode.
-fn panel_tls_paths(cfg: &AppConfig) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    match cfg.panel_tls_mode.as_str() {
+fn detect_public_ip() -> Option<String> {
+    if let Ok(v) = std::env::var("CONCORD_PUBLIC_IP") {
+        if !v.trim().is_empty() {
+            return Some(v.trim().to_string());
+        }
+    }
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    sock.local_addr().ok().map(|a| a.ip().to_string())
+}
+
+fn panel_tls_paths(
+    cfg: &AppConfig,
+    mode: &str,
+    domain: &str,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    match mode {
         "cert" => {
-            if cfg.panel_tls_domain.is_empty() {
-                error!("CONCORD_PANEL_TLS=cert requires CONCORD_PANEL_TLS_DOMAIN");
+            if domain.is_empty() {
+                error!("panel TLS cert mode requires a cert domain");
                 std::process::exit(1);
             }
-            let dir = cfg.certs_dir.join(&cfg.panel_tls_domain);
+            let dir = cfg.certs_dir.join(domain);
             Some((dir.join("fullchain.pem"), dir.join("privkey.pem")))
         }
         "file" => match (&cfg.panel_tls_cert, &cfg.panel_tls_key) {
@@ -58,13 +73,19 @@ fn panel_tls_paths(cfg: &AppConfig) -> Option<(std::path::PathBuf, std::path::Pa
             let cert_path = dir.join("cert.pem");
             let key_path = dir.join("key.pem");
             if !cert_path.is_file() || !key_path.is_file() {
-                let domain = if cfg.panel_tls_domain.is_empty() {
+                let domain = if domain.is_empty() {
                     "localhost".to_string()
                 } else {
-                    cfg.panel_tls_domain.clone()
+                    domain.to_string()
                 };
-                let (cert_pem, key_pem) =
-                    match concord_serverd::crypto::generate_self_signed_cert(&domain) {
+                let mut extra_sans = vec!["localhost".to_string()];
+                if let Some(ip) = detect_public_ip() {
+                    extra_sans.push(ip);
+                }
+                let (cert_pem, key_pem) = match concord_serverd::crypto::generate_self_signed_cert_with_sans(
+                    &domain,
+                    &extra_sans,
+                ) {
                         Ok(v) => v,
                         Err(e) => {
                             error!("failed to generate panel self-signed cert: {e}");
@@ -95,6 +116,13 @@ fn panel_tls_paths(cfg: &AppConfig) -> Option<(std::path::PathBuf, std::path::Pa
 }
 
 async fn async_main(cfg: AppConfig) {
+    // Upgrade guard: pre-v0.5 installs without explicit panel TLS env were
+    // plain HTTP (often behind a reverse proxy). Preserve that instead of
+    // silently switching to self-signed HTTPS on binary auto-update.
+    let pre_existing_store = cfg.state_dir.join("store.json").exists()
+        && !std::fs::read_to_string(cfg.state_dir.join("store.json"))
+            .map(|raw| raw.contains("panelTlsMode"))
+            .unwrap_or(false);
     let store = match Store::new(cfg.state_dir.clone()) {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -175,6 +203,40 @@ async fn async_main(cfg: AppConfig) {
     core.start_traffic_collector();
     concord_serverd::updater::start_core_auto_updater(core.clone(), cfg.clone(), store.clone());
 
+    // Effective panel TLS: explicit env > Web/CLI store setting > auto
+    // (applied cert if any, else self-signed). Install script only seeds
+    // the first boot; day-to-day changes happen in Web/CLI.
+    let (eff_mode, eff_domain) = if cfg.panel_tls_env_explicit {
+        (cfg.panel_tls_mode.clone(), cfg.panel_tls_domain.clone())
+    } else {
+        let snap = store.snapshot();
+        match snap.settings.panel_tls_mode.as_str() {
+            "self-signed" | "off" => (snap.settings.panel_tls_mode.clone(), String::new()),
+            "cert" => ("cert".to_string(), snap.settings.panel_tls_domain.clone()),
+            _ if !snap.settings.applied_cert_domain.is_empty() => {
+                ("cert".to_string(), snap.settings.applied_cert_domain.clone())
+            }
+            _ if pre_existing_store => ("off".to_string(), String::new()),
+            _ => ("self-signed".to_string(), cfg.panel_tls_domain.clone()),
+        }
+    };
+    let tls_paths = panel_tls_paths(&cfg, &eff_mode, &eff_domain);
+    let panel_tls_paths_shared = Arc::new(std::sync::Mutex::new(tls_paths.clone()));
+    let panel_tls_config = match &tls_paths {
+        Some((cp, kp)) => {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            match axum_server::tls_rustls::RustlsConfig::from_pem_file(cp, kp).await {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    error!("failed to load panel TLS cert/key: {e}");
+                    core.close().await;
+                    std::process::exit(1);
+                }
+            }
+        }
+        None => None,
+    };
+
     let bind_addr = cfg.bind_addr();
     let app_state = AppState {
         cfg: cfg.clone(),
@@ -182,58 +244,52 @@ async fn async_main(cfg: AppConfig) {
         store,
         core: core.clone(),
         certs,
+        panel_tls_config: panel_tls_config.clone(),
+        panel_tls_paths: panel_tls_paths_shared.clone(),
+        panel_tls_effective_mode: eff_mode.clone(),
     };
     let app = build_router(app_state);
 
-    let scheme = if cfg.panel_tls_enabled() { "https" } else { "http" };
+    let scheme = if eff_mode != "off" { "https" } else { "http" };
     info!(
         "Concord Server Panel listening on {scheme}://{}{} (version={}, workers={}, tls={})",
-        bind_addr, cfg.base_path, cfg.version, cfg.worker_threads, cfg.panel_tls_mode
+        bind_addr, cfg.base_path, cfg.version, cfg.worker_threads, eff_mode
     );
 
     let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
-    let res: std::io::Result<()> = match panel_tls_paths(&cfg) {
-        Some((cert_path, key_path)) => {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-            let tls_config =
-                match axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert_path, &key_path)
-                    .await
-                {
-                    Ok(c) => c,
-                    Err(e) => {
-                        error!("failed to load panel TLS cert/key: {e}");
-                        core.close().await;
-                        std::process::exit(1);
-                    }
-                };
+    let res: std::io::Result<()> = match panel_tls_config {
+        Some(tls_config) => {
             // Hot-reload cert/key when files change (ACME renewal, 1Panel
             // local-sync, manual replacement) — no restart, no dropped panel.
+            // Paths are read from shared state so Web/CLI cert switches apply.
             {
                 let watch_cfg = tls_config.clone();
-                let (watch_cert, watch_key) = (cert_path.clone(), key_path.clone());
+                let watch_paths = panel_tls_paths_shared.clone();
                 tokio::spawn(async move {
                     let stamp = |p: &std::path::Path| {
-                        std::fs::metadata(p)
-                            .and_then(|m| m.modified())
-                            .ok()
+                        std::fs::metadata(p).and_then(|m| m.modified()).ok()
                     };
-                    let mut last = (stamp(&watch_cert), stamp(&watch_key));
+                    let mut last: Option<(std::path::PathBuf, std::path::PathBuf)> = None;
+                    let mut last_stamp = (None, None);
                     let mut interval = tokio::time::interval(Duration::from_secs(60));
                     interval.tick().await;
                     loop {
                         interval.tick().await;
-                        let now = (stamp(&watch_cert), stamp(&watch_key));
-                        if now != last {
-                            match watch_cfg
-                                .reload_from_pem_file(&watch_cert, &watch_key)
-                                .await
+                        let current = watch_paths.lock().unwrap().clone();
+                        if let Some((cp, kp)) = current {
+                            let now = (stamp(&cp), stamp(&kp));
+                            if last.as_ref() != Some(&(cp.clone(), kp.clone()))
+                                || now != last_stamp
                             {
-                                Ok(()) => {
-                                    info!("Panel TLS certificate hot-reloaded from disk");
-                                    last = now;
-                                }
-                                Err(e) => {
-                                    warn!("Panel TLS hot-reload failed (keeping old cert): {e}");
+                                match watch_cfg.reload_from_pem_file(&cp, &kp).await {
+                                    Ok(()) => {
+                                        info!("Panel TLS certificate hot-reloaded from disk");
+                                        last = Some((cp, kp));
+                                        last_stamp = now;
+                                    }
+                                    Err(e) => {
+                                        warn!("Panel TLS hot-reload failed (keeping old cert): {e}");
+                                    }
                                 }
                             }
                         }

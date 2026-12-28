@@ -78,8 +78,8 @@ Options:
   --acme                 Install lightweight acme.sh for Let's Encrypt / ZeroSSL auto-renewal
   --protocols <LIST>     Pre-create inbounds (comma-separated: vless,hysteria2,tuic,anytls,trojan,shadowsocks or none)
   --enable-ipv6          Also create a paired IPv6 inbound for each selected protocol
-  --no-ipv6              Create IPv4 inbounds only (skip IPv6 prompt)
-  --non-interactive      Skip interactive protocol/IPv6 prompts
+  --no-ipv6              Create IPv4 inbounds only
+  --non-interactive      Accepted for compatibility (installer is always non-interactive)
   --version <TAG>        Release tag to install (default: latest)
   --proxy <URL>          HTTP/HTTPS/SOCKS5 proxy for curl
   --mirror <URL>         Optional GitHub download mirror prefix
@@ -445,31 +445,9 @@ parse_proto_tokens() {
 if [[ "$NO_START" -eq 0 && "$HAS_SYSTEMD" -eq 1 ]] && systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
   if [[ "$PROTOCOLS_EXPLICIT" -eq 1 ]]; then
     parse_proto_tokens "$INIT_PROTOCOLS"
-  elif [[ "$IS_UPGRADE" -eq 0 && "$NON_INTERACTIVE" -eq 0 && -r /dev/tty ]]; then
-    echo ""
-    echo "-------------------------------------------------------------------------"
-    echo "是否现在初始化部署代理节点？（也可以直接回车，稍后在 Web 面板中添加）"
-    echo "  0) 稍后在面板添加（默认）"
-    echo "  1) VLESS + Reality   (TCP，无需证书，推荐)"
-    echo "  2) Hysteria2         (UDP/QUIC，自动生成临时自签证书)"
-    echo "  3) TUIC v5           (UDP/QUIC，自动生成临时自签证书)"
-    echo "  4) AnyTLS            (TCP TLS，自动生成临时自签证书)"
-    echo "  5) Trojan            (TCP TLS，自动生成临时自签证书)"
-    echo "  6) Shadowsocks 2022  (TCP+UDP，无需证书)"
-    printf "请输入协议序号（可多选，逗号分隔如 1,2；回车跳过）: " > /dev/tty
-    IFS= read -r PROTO_INPUT < /dev/tty || PROTO_INPUT=""
-    parse_proto_tokens "$PROTO_INPUT"
   fi
 
   if [[ "${#SELECTED_PROTOS[@]}" -gt 0 ]]; then
-    if [[ "$IPV6_EXPLICIT" -eq 0 && "$NON_INTERACTIVE" -eq 0 && -r /dev/tty ]]; then
-      printf "是否为以上所选节点统一启用 IPv6（各创建一个同协议 IPv6 节点）? [y/N]: " > /dev/tty
-      IFS= read -r IPV6_INPUT < /dev/tty || IPV6_INPUT=""
-      case "$IPV6_INPUT" in
-        y|Y|yes|YES) INIT_IPV6="1" ;;
-        *) INIT_IPV6="0" ;;
-      esac
-    fi
     [[ -z "$INIT_IPV6" ]] && INIT_IPV6="0"
 
     PANEL_SCHEME="http"; [[ "$PANEL_TLS" != "off" ]] && PANEL_SCHEME="https"
@@ -628,5 +606,16 @@ if [[ "${#CREATED_NODES[@]}" -gt 0 ]]; then
 fi
 echo "  Config Env  : ${ENV_FILE}"
 echo "  Data Dir    : ${DATA_DIR}"
-echo "  CLI Helper  : concord-server (status | restart | logs | info | upgrade-core | upgrade | uninstall)"
+echo "  CLI Helper  : concord-server help   (tls / cert / inbound / doctor, --json for scripts & AI)"
+echo ""
+echo "  Next steps:"
+echo "    1) Open the Panel URL above and log in with the Panel Secret."
+echo "       Self-signed HTTPS shows a browser warning once — that is expected (mode A, no domain)."
+echo "    2) Add nodes in the Web panel, or:  concord-server inbound list"
+echo "    3) Have a domain? Upgrade to a formal cert anytime, no reinstall:"
+echo "         concord-server tls acme your.domain.com          # new cert, auto-renew (HTTP-01)"
+echo "         concord-server cert link your.domain.com --cert /path/fullchain.pem --key /path/privkey.pem"
+echo "         concord-server cert apply your.domain.com        # apply to nodes + panel HTTPS"
+echo "    4) Behind a reverse proxy instead?  concord-server tls off"
+echo "    5) Health check anytime:            concord-server doctor"
 echo "========================================================================="

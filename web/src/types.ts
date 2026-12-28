@@ -217,6 +217,8 @@ export interface ServerSettings {
   publicHost: string;
   appliedCertDomain: string;
   appliedDomain: string;
+  panelTlsMode: string;
+  panelTlsDomain: string;
   logLevel: string;
   ipv6: boolean;
   subEnabled: boolean;

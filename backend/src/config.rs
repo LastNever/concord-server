@@ -30,6 +30,8 @@ pub struct AppConfig {
     /// Native TLS means small VPSes
     /// need no separate reverse proxy just to serve the panel over HTTPS.
     pub panel_tls_mode: String,
+    /// True when CONCORD_PANEL_TLS was explicitly set (overrides Web/CLI setting)
+    pub panel_tls_env_explicit: bool,
     pub panel_tls_domain: String,
     pub panel_tls_cert: Option<PathBuf>,
     pub panel_tls_key: Option<PathBuf>,
@@ -96,6 +98,7 @@ impl AppConfig {
             .filter(|&n| (1..=16).contains(&n))
             .unwrap_or(2);
 
+        let panel_tls_env_explicit = env_non_empty("CONCORD_PANEL_TLS").is_some();
         let panel_tls_mode = env_non_empty("CONCORD_PANEL_TLS")
             .map(|v| v.to_ascii_lowercase())
             .filter(|v| ["off", "self-signed", "file", "cert"].contains(&v.as_str()))
@@ -123,6 +126,7 @@ impl AppConfig {
             core_addr,
             worker_threads,
             panel_tls_mode,
+            panel_tls_env_explicit,
             panel_tls_domain,
             panel_tls_cert,
             panel_tls_key,

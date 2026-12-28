@@ -30,7 +30,9 @@
 
 ## 一键安装（Linux systemd，推荐）
 
-默认开放公网访问，**自动生成随机访问路径（隐藏入口）和 20 位随机登录密码**，并自动在宿主机防火墙放行面板端口：
+**一条命令装好就能用，不提问、不配置。** 默认自签 HTTPS（无域名也能加密访问）、随机隐藏路径、20 位随机密码、自动放行防火墙；装完直接打印面板链接和下一步指引。详细配置之后在 Web 面板或 CLI 里改，不用重装：
+
+![Concord Server 面板](docs/screenshot-dashboard.png)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/LastNever/concord-server/main/scripts/install.sh | \
@@ -46,6 +48,29 @@ curl -fsSL https://raw.githubusercontent.com/LastNever/concord-server/main/scrip
 
 > **云主机提示**：安装脚本会自动配置本机 `ufw` / `firewalld` / `iptables`；如果你使用的是 **甲骨文 OCI、阿里云、腾讯云、AWS** 等云服务商，请在云控制台的安全列表 / 安全组中同步放行面板端口（默认 `TCP 2053`）及后续创建的节点端口。
 > 如希望面板完全不暴露公网、仅走反代或 SSH 隧道，可在安装时加 `--bind 127.0.0.1`。
+
+### 面板 HTTPS 四种模式（装完随时切换，不用重装）
+
+| 模式 | 场景 | 怎么开 |
+| --- | --- | --- |
+| **A 自签**（默认） | 没有域名，IP 直连 | 装好就是，浏览器警告一次 |
+| **B 已有证书** | 1Panel/Nginx 已有正式证书、泛域名证书 | `concord-server cert link 域名 --cert /path/fullchain.pem --key /path/privkey.pem` 后 `cert apply 域名` |
+| **C 新申请** | 有域名、小机器（如搬瓦工） | `concord-server tls acme 你的域名`（默认 HTTP-01 自动续签；`--dns cloudflare --dns-env CF_Token=...` 走 DNS-01） |
+| **D 反代** | 已有 1Panel/Nginx/Caddy 反代面板 | `concord-server tls off`（节点证书不受影响，照常一键应用） |
+
+一键应用证书默认同时切换面板 HTTPS；证书续期/同步后面板 60 秒内热重载，不重启、不断连。
+反代只代理面板与订阅的 HTTP，节点（Hysteria2/TUIC 等 UDP、Trojan/VLESS 等 TCP+TLS）由核心直接终止 TLS，与反代无关。
+
+### CLI（人 + AI 都能用）
+
+```bash
+concord-server info --json        # 面板地址/模式/证书到期/节点数
+concord-server doctor --json      # 自检
+concord-server tls status         # 面板 HTTPS 当前模式
+concord-server cert list          # 证书列表
+concord-server inbound list       # 节点列表
+concord-server help               # 全部命令（多数支持 --json，退出码明确）
+```
 
 ---
 

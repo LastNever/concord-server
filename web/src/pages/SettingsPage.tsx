@@ -22,6 +22,8 @@ export function SettingsPage({ notify }: { notify: (msg: string, err?: boolean) 
   const [currentSecret, setCurrentSecret] = useState('');
   const [newSecret, setNewSecret] = useState('');
   const [saving, setSaving] = useState(false);
+  const [panelTls, setPanelTls] = useState<Awaited<ReturnType<typeof api.panelTls>> | null>(null);
+  const [tlsBusy, setTlsBusy] = useState(false);
 
   const [coreUpdate, setCoreUpdate] = useState<CoreUpdateInfo | null>(null);
   const [panelUpdate, setPanelUpdate] = useState<PanelUpdateInfo | null>(null);
@@ -35,6 +37,7 @@ export function SettingsPage({ notify }: { notify: (msg: string, err?: boolean) 
       const res = await api.getSettings();
       setSettings(res.settings);
       setFromEnv(res.fromEnv);
+      try { setPanelTls(await api.panelTls()); } catch { /* older backend */ }
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Load failed', true);
     }
@@ -168,6 +171,62 @@ export function SettingsPage({ notify }: { notify: (msg: string, err?: boolean) 
 
   return (
     <div className="space-y-5">
+
+      {/* Panel HTTPS */}
+      <div className="cs-card p-5 space-y-3 text-xs">
+        <h2 className="text-sm font-bold">{lang === 'zh' ? '面板 HTTPS' : 'Panel HTTPS'}</h2>
+        {panelTls ? (
+          <>
+            <p className="text-[var(--text-muted)]">
+              {lang === 'zh' ? '当前模式' : 'Current mode'}:{' '}
+              <b>{panelTls.effectiveMode}</b>
+              {panelTls.cert && (
+                <> · {panelTls.cert.subject} · {panelTls.cert.issuer}
+                {typeof panelTls.cert.daysRemaining === 'number' &&
+                  ` · ${panelTls.cert.daysRemaining}${lang === 'zh' ? ' 天后到期' : 'd left'}`}</>
+              )}
+              {panelTls.envExplicit &&
+                (lang === 'zh' ? '（由环境变量锁定，Web 修改重启后不生效）' : ' (locked by env)')}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {[
+                ['', lang === 'zh' ? '自动（已应用证书/自签）' : 'Auto'],
+                ['self-signed', lang === 'zh' ? '自签（无域名）' : 'Self-signed'],
+                ['off', lang === 'zh' ? '明文（反代）' : 'Off (reverse proxy)'],
+              ].map(([mode, label]) => (
+                <button
+                  key={mode}
+                  disabled={tlsBusy}
+                  className="cs-btn"
+                  onClick={async () => {
+                    setTlsBusy(true);
+                    try {
+                      const r = await api.setPanelTls(mode);
+                      notify(
+                        r.needsRestart
+                          ? lang === 'zh' ? '已保存，重启面板后生效' : 'Saved; restart panel to apply'
+                          : lang === 'zh' ? '已切换' : 'Switched'
+                      );
+                      setPanelTls(await api.panelTls());
+                    } catch (e) {
+                      notify(e instanceof Error ? e.message : 'Failed', true);
+                    } finally { setTlsBusy(false); }
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <p className="text-[var(--text-muted)]">
+              {lang === 'zh'
+                ? '有域名想用正式证书：到「TLS 证书」页申请或关联证书后一键应用，面板会自动切换。也可以用 CLI：concord-server tls acme 你的域名'
+                : 'For a formal cert, apply one on the TLS Certificates page; the panel switches automatically. Or CLI: concord-server tls acme your.domain'}
+            </p>
+          </>
+        ) : (
+          <p className="text-[var(--text-muted)]">…</p>
+        )}
+      </div>
       {/* General Settings */}
       <div className="cs-card p-5 space-y-4 text-xs">
         <h2 className="text-sm font-bold">

@@ -285,6 +285,14 @@ pub struct ServerSettings {
     /// Applied effective domain locked across panel, subscriptions, and TLS inbounds
     #[serde(default, rename = "appliedDomain")]
     pub applied_domain: String,
+    /// Panel HTTPS mode chosen in Web/CLI: "" = auto (applied cert if any,
+    /// else self-signed), "self-signed", "cert", "off" (reverse proxy).
+    /// Env CONCORD_PANEL_TLS, when explicitly set, overrides this.
+    #[serde(default, rename = "panelTlsMode")]
+    pub panel_tls_mode: String,
+    /// Managed cert domain for panel HTTPS when panel_tls_mode = "cert"
+    #[serde(default, rename = "panelTlsDomain")]
+    pub panel_tls_domain: String,
     #[serde(default = "default_log_level", rename = "logLevel")]
     pub log_level: String,
     #[serde(default = "default_true")]
@@ -319,6 +327,8 @@ impl Default for ServerSettings {
             public_host: String::new(),
             applied_cert_domain: String::new(),
             applied_domain: String::new(),
+            panel_tls_mode: String::new(),
+            panel_tls_domain: String::new(),
             log_level: default_log_level(),
             ipv6: true,
             sub_enabled: true,

@@ -95,6 +95,16 @@ pub fn generate_ss2022_key(cipher: &str) -> String {
 /// Generate a self-signed ECDSA P-256 TLS certificate (PEM cert + PEM key)
 /// suitable for Hysteria2 / TUIC / AnyTLS quick start without a CA.
 pub fn generate_self_signed_cert(domain: &str) -> Result<(String, String), String> {
+    generate_self_signed_cert_with_sans(domain, &[])
+}
+
+/// Like generate_self_signed_cert, plus extra SANs (domains or IPs).
+/// Panel self-signed certs include the public IP + localhost so IP access
+/// gets a name-matching cert (mode A: no domain).
+pub fn generate_self_signed_cert_with_sans(
+    domain: &str,
+    extra_sans: &[String],
+) -> Result<(String, String), String> {
     let clean = domain.trim();
     if clean.is_empty() {
         return Err("domain cannot be empty".to_string());
@@ -117,8 +127,23 @@ pub fn generate_self_signed_cert(domain: &str) -> Result<(String, String), Strin
     );
     params.not_before = now;
     params.not_after = ten_years;
-    if let Ok(ip) = clean.parse() {
-        params.subject_alt_names = vec![SanType::IpAddress(ip)];
+    let mut sans: Vec<SanType> = Vec::new();
+    let mut push_san = |name: &str, sans: &mut Vec<SanType>| {
+        if let Ok(ip) = name.parse() {
+            sans.push(SanType::IpAddress(ip));
+        } else if let Ok(dns) = name.to_string().try_into() {
+            sans.push(SanType::DnsName(dns));
+        }
+    };
+    push_san(clean, &mut sans);
+    for extra in extra_sans {
+        let e = extra.trim();
+        if !e.is_empty() && e != clean {
+            push_san(e, &mut sans);
+        }
+    }
+    if !sans.is_empty() {
+        params.subject_alt_names = sans;
     }
 
     let key_pair = KeyPair::generate().map_err(|e| format!("generate keypair: {e}"))?;

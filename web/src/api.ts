@@ -172,7 +172,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ domain }),
     }),
-  applyCert: (domain: string, prefix = '') =>
+  applyCert: (domain: string, prefix = '', panel = true) =>
     req<{
       ok: boolean;
       appliedCertDomain: string;
@@ -182,7 +182,22 @@ export const api = {
       reloadError: string;
     }>(`/api/certs/${encodeURIComponent(domain)}/apply`, {
       method: 'POST',
-      body: JSON.stringify({ prefix }),
+      body: JSON.stringify({ prefix, panel }),
+    }),
+  panelTls: () =>
+    req<{
+      effectiveMode: string;
+      settingMode: string;
+      settingDomain: string;
+      envExplicit: boolean;
+      appliedCertDomain: string;
+      appliedDomain: string;
+      cert: { subject: string; issuer: string; isSelfSigned?: boolean; daysRemaining?: number } | null;
+    }>('/api/panel-tls'),
+  setPanelTls: (mode: string, domain = '') =>
+    req<{ ok: boolean; switched: boolean; needsRestart: boolean }>('/api/panel-tls', {
+      method: 'PUT',
+      body: JSON.stringify({ mode, domain }),
     }),
   unapplyCert: () => req<{ ok: boolean }>('/api/certs/unapply', { method: 'POST' }),
   renewCert: (domain: string) =>

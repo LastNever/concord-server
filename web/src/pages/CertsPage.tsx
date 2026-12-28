@@ -26,6 +26,7 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
   const [appliedDomain, setAppliedDomain] = useState('');
   const [selectedDomain, setSelectedDomain] = useState('');
   const [wildcardPrefix, setWildcardPrefix] = useState('');
+  const [applyToPanel, setApplyToPanel] = useState(true);
 
   // Add-certificate form states
   const [mode, setMode] = useState<
@@ -165,7 +166,7 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
     }
     setBusy(true);
     try {
-      const res = await api.applyCert(selectedCert.domain, selectedIsWildcard ? wildcardPrefix.trim() : '');
+      const res = await api.applyCert(selectedCert.domain, selectedIsWildcard ? wildcardPrefix.trim() : '', applyToPanel);
       notify(
         lang === 'zh'
           ? `已一键应用域名 ${res.appliedDomain}（同步更新 ${res.updatedInbounds} 个节点，全站域名已锁定）`
@@ -481,6 +482,19 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
                       ? '点击「一键应用」后，将自动把对应域名填入面板公网域名、订阅链接以及所有需要 TLS 证书的节点，并锁定各处域名输入框（不再允许零散手改）。'
                       : 'Automatically fills the domain into panel public host, subscription URLs, and all TLS inbounds, locking manual domain edits across the UI.'}
                   </p>
+
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={applyToPanel}
+                      onChange={(e) => setApplyToPanel(e.target.checked)}
+                    />
+                    <span>
+                      {lang === 'zh'
+                        ? '同时用于面板 HTTPS（反代模式下自动忽略）'
+                        : 'Also use for panel HTTPS (ignored behind a reverse proxy)'}
+                    </span>
+                  </label>
 
                   {selectedIsWildcard ? (
                     <div className="cs-tonal p-4 space-y-2.5">

@@ -16,5 +16,5 @@
   <circle cx="67" cy="66" r="2.8" fill="#A7F3D0"/>
   <text x="118" y="60" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="38" font-weight="800" letter-spacing="-0.8" fill="url(#titleGrad)">Concord</text>
   <text x="280" y="60" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="21" font-weight="700" fill="#10B981">Server</text>
-  <text x="120" y="85" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="13" font-weight="500" fill="#64748B">Ultra-Lightweight Personal Rust Proxy Server &amp; Panel (512MB VPS Ready)</text>
+  <text x="120" y="85" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="13" font-weight="500" fill="#64748B">Lightweight Rust Proxy Server &amp; Web Panel for Concord</text>
 </svg>

@@ -102,6 +102,8 @@ export interface CertView {
   dnsProvider: string;
   autoRenew: boolean;
   email: string;
+  sourceCertPath?: string;
+  sourceKeyPath?: string;
   createdAt: string;
   lastRenewedAt?: string;
   lastError: string;
@@ -109,6 +111,27 @@ export interface CertView {
   certPath: string;
   keyPath: string;
   info?: CertInfo;
+}
+
+export interface FirewallActionResult {
+  managed: boolean;
+  backend: string;
+  opened: string[];
+  closed: string[];
+  warnings: string[];
+  cloudHint: boolean;
+}
+
+export interface PanelUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  publishedAt: string;
+  releaseUrl: string;
+  releaseNotes: string;
+  assetName: string;
+  assetSize: number;
+  canSelfUpgrade: boolean;
 }
 
 export interface KernelTuningStatus {
@@ -189,6 +212,11 @@ export interface ServerSettings {
   ipv6: boolean;
   subEnabled: boolean;
   subToken: string;
+  autoManageFirewall: boolean;
+  autoUpdateCore: boolean;
+  autoUpdateIntervalHours: number;
+  updateMirror: string;
+  updateProxy: string;
   routing: {
     blockPrivateIps: boolean;
     blockSmtp: boolean;

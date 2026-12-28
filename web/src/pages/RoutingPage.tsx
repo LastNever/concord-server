@@ -97,9 +97,7 @@ export function RoutingPage({ notify }: { notify: (msg: string, err?: boolean) =
         <div className="flex items-center justify-between flex-wrap gap-2">
           <h2 className="text-sm font-bold flex items-center gap-2">
             <Link2 className="w-4 h-4 text-[var(--accent)]" />
-            {lang === 'zh'
-              ? '私人一键订阅（直连 Concord Client / FlClash）'
-              : 'Private Subscription (Concord Client / FlClash)'}
+            {lang === 'zh' ? '订阅链接' : 'Subscription URL'}
           </h2>
           <div className="flex items-center gap-3 text-xs">
             <label className="inline-flex items-center gap-1.5 font-medium">
@@ -165,7 +163,7 @@ export function RoutingPage({ notify }: { notify: (msg: string, err?: boolean) =
       <div className="cs-card p-5 space-y-4 text-xs">
         <h3 className="text-sm font-bold flex items-center gap-2">
           <Shield className="w-4 h-4 text-emerald-500" />
-          {lang === 'zh' ? '出口安全防护与分流链（保护珍贵 VPS IP）' : 'Outbound Security & Unlock Chain'}
+          {lang === 'zh' ? '出口规则与上游代理' : 'Outbound Rules & Upstream Proxy'}
         </h3>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -205,12 +203,12 @@ export function RoutingPage({ notify }: { notify: (msg: string, err?: boolean) =
             />
             <div>
               <div className="font-semibold">
-                {lang === 'zh' ? '屏蔽 SMTP 发信端口 (防滥用封机)' : 'Block Outbound SMTP (25/465/587)'}
+                {lang === 'zh' ? '屏蔽 SMTP 发信端口 (25/465/587)' : 'Block Outbound SMTP (25/465/587)'}
               </div>
               <div className="text-[var(--text-muted)] mt-0.5">
                 {lang === 'zh'
-                  ? '防止代理被滥用群发垃圾邮件导致 VPS IP 拉黑'
-                  : 'Protects VPS IP reputation from spam port abuse'}
+                  ? '阻止通过代理转发邮件端口流量'
+                  : 'Blocks outbound mail port forwarding'}
               </div>
             </div>
           </label>

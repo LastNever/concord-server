@@ -176,7 +176,7 @@ pub struct Inbound {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedCert {
     pub domain: String,
-    /// "acme-http" | "acme-dns" | "manual" | "self-signed"
+    /// "acme-http" | "acme-dns" | "local-sync" | "manual" | "self-signed"
     pub provider: String,
     #[serde(default, rename = "dnsProvider")]
     pub dns_provider: String,
@@ -184,6 +184,11 @@ pub struct ManagedCert {
     pub auto_renew: bool,
     #[serde(default)]
     pub email: String,
+    /// For "local-sync": host filesystem paths managed by external tools (e.g. 1Panel, Nginx, Certbot)
+    #[serde(default, rename = "sourceCertPath")]
+    pub source_cert_path: String,
+    #[serde(default, rename = "sourceKeyPath")]
+    pub source_key_path: String,
     #[serde(rename = "createdAt")]
     pub created_at: DateTime<Utc>,
     #[serde(default, rename = "lastRenewedAt")]
@@ -276,6 +281,18 @@ pub struct ServerSettings {
     pub sub_enabled: bool,
     #[serde(default = "default_sub_token", rename = "subToken")]
     pub sub_token: String,
+    /// Automatically open/close host firewall ports when adding/toggling/deleting inbounds
+    #[serde(default = "default_true", rename = "autoManageFirewall")]
+    pub auto_manage_firewall: bool,
+    /// Automatically check and upgrade persisted Concord core from upstream releases
+    #[serde(default, rename = "autoUpdateCore")]
+    pub auto_update_core: bool,
+    #[serde(default = "default_update_hours", rename = "autoUpdateIntervalHours")]
+    pub auto_update_interval_hours: u32,
+    #[serde(default, rename = "updateMirror")]
+    pub update_mirror: String,
+    #[serde(default, rename = "updateProxy")]
+    pub update_proxy: String,
     #[serde(default)]
     pub routing: RoutingConfig,
 }
@@ -289,6 +306,11 @@ impl Default for ServerSettings {
             ipv6: true,
             sub_enabled: true,
             sub_token: default_sub_token(),
+            auto_manage_firewall: true,
+            auto_update_core: false,
+            auto_update_interval_hours: default_update_hours(),
+            update_mirror: String::new(),
+            update_proxy: String::new(),
             routing: RoutingConfig::default(),
         }
     }
@@ -449,4 +471,7 @@ fn default_loopback() -> String {
 }
 fn default_warp_port() -> u16 {
     40000
+}
+fn default_update_hours() -> u32 {
+    24
 }

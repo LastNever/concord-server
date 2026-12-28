@@ -1,8 +1,8 @@
 <div align="center">
   <img src="docs/logo.svg" alt="concord-server" width="460" />
 
-  <p><strong>Ultra-Lightweight Full-Stack Rust Personal Proxy Server &amp; Panel — Engineered for 512MB VPSes</strong></p>
-  <p>Powered by <a href="https://github.com/concord-net/concord">concord-net/concord</a> (musl + low-RSS jemalloc) · Static Rust Control Plane <code>concord-serverd</code> · Modern Embedded Web UI</p>
+  <p><strong>Lightweight Personal Rust Proxy Server &amp; Web Panel Powered by Concord</strong></p>
+  <p><a href="https://github.com/concord-net/concord">concord-net/concord</a> (musl + jemalloc) · Static Rust Control Plane <code>concord-serverd</code> · Embedded Web UI</p>
 
   <p>
     <a href="https://github.com/LastNever/concord-server/actions/workflows/ci.yml">
@@ -28,62 +28,63 @@
 
 ---
 
-## Why Concord Server?
+## One-Click Install (Linux systemd, Recommended)
 
-Traditional multi-tenant panels (like 3x-ui) run two Go runtimes plus SQLite, often consuming 100–200 MiB RAM at idle and risking OOM on **512MB VPSes** (BandwagonHost Minibox, RackNerd, Oracle micro instances).
-
-**Concord Server** is purpose-built for **personal self-hosting** with a **100% Rust data + control stack**:
-- **~22–35 MiB total idle RSS** (`concord-serverd` static musl binary + `concord-net/concord` musl core with low-RSS jemalloc).
-- **Zero-glibc native installs**: Release bundles ship a tiny self-contained musl runtime (~2.5 MB), running natively on Debian 11/12/13, Ubuntu 20.04–24.04, Alpine, Rocky, and AlmaLinux without Docker RAM overhead.
-- **Full 3x-ui-class feature set**: VLESS Reality (Vision / XHTTP / WS / gRPC), Hysteria2 (+ port hopping + masquerade), TUIC v5, AnyTLS, Trojan, Shadowsocks 2022 (+ ShadowTLS v3), VMess, NaiveProxy, in-browser SVG QR codes, Clash/Concord YAML subscriptions, ACME HTTP-01/DNS-01 auto-renewal, BBR + QUIC sysctl tuning, firewall port audit, and outbound SSRF/SMTP protection.
-
----
-
-## One-Click Native Install (Recommended for 512MB VPS)
+Listens on `0.0.0.0:2053` by default with an auto-generated secret URL path and 20-character password, and opens the panel port in your host firewall automatically:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/LastNever/concord-server/main/scripts/install.sh | \
-  sudo bash -s -- --bbr --swap --acme
+  sudo bash -s -- --bbr --acme
 ```
 
-### Loopback-Only Hardened Mode (SSH Tunnel Access Only)
+Customize port, secret path, and password (add `--swap` on 512MB VPSes):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/LastNever/concord-server/main/scripts/install.sh | \
-  sudo bash -s -- --bind 127.0.0.1 --port 2053 --bbr --swap --acme
+  sudo bash -s -- --port 2053 --path /my-panel --secret "your-strong-password" --bbr --swap --acme
 ```
 
-Then access securely via SSH port forwarding:
-```bash
-ssh -N -L 2053:127.0.0.1:2053 root@<YOUR_VPS_IP>
-```
+> **Cloud Firewall Note**: `install.sh` automatically configures host `ufw` / `firewalld` / `iptables`. If hosted on Oracle OCI, AWS, Aliyun, or Tencent Cloud, also allow TCP `2053` (and your inbound ports) in your cloud Security List / Security Group. Pass `--bind 127.0.0.1` if you prefer reverse-proxy or SSH-tunnel-only access.
 
 ---
 
-## CLI Management Helper
+## Features
+
+- **Low Memory Footprint (~25 MiB Idle RSS)**: Full Rust stack (`concord-serverd` ~3.5 MiB + `concord-core` musl/jemalloc ~21.5 MiB) with a self-contained musl runtime that runs natively on Debian 11–13, Ubuntu 20.04–24.04, Alpine, and Rocky without glibc conflicts.
+- **Inbound Protocols**: VLESS + Reality (Vision / XHTTP / WS / gRPC), Hysteria2 (+ obfs + masquerade + UDP port hopping), TUIC v5, AnyTLS, Trojan, Shadowsocks 2022 (+ ShadowTLS v3), VMess, NaiveProxy — validated with `concord -t` before every hot reload.
+- **Automatic Host Firewall Sync**: Opens TCP/UDP ports (and UDP port-hopping NAT rules) automatically when adding/enabling an inbound, closes unused ports on delete/disable, and reminds you to sync cloud security groups.
+- **Flexible TLS Certificates**: Sync existing host certificate directories (e.g. 1Panel, Nginx, Caddy, Certbot) with hourly auto-sync, issue/auto-renew via `acme.sh` (DNS-01 / HTTP-01), generate ECDSA self-signed certs, or paste PEM manually.
+- **Decoupled Auto-Updates**: Concord core lives in `<data_dir>/bin/` with optional scheduled auto-updates or one-click upgrades (SHA256 verified + `concord -t` preflight + automatic rollback), plus panel self-update on systemd hosts.
+- **Subscriptions & QR Codes**: Local SVG QR codes, standard share URIs, Clash/Concord YAML snippets, and `/sub/<token>` endpoints.
+
+---
+
+## CLI Helper
 
 ```bash
-concord-server info            # Show panel URL, secret path, password & status
-concord-server status          # Systemd status & memory usage
+concord-server info            # Panel URL, secret path, password & status
+concord-server status          # Service status & memory usage
 concord-server restart         # Restart service
 concord-server logs            # Tail live journal logs
-concord-server reset-secret    # Rotate panel secret
-concord-server upgrade         # In-place upgrade preserving config & certs
-concord-server uninstall       # Remove binaries (--purge deletes data too)
+concord-server reset-secret    # Rotate panel password
+concord-server upgrade-core    # Upgrade persisted Concord core (SHA256 verified)
+concord-server upgrade         # Upgrade panel & runtime
+concord-server uninstall       # Remove binaries (--purge removes data too)
 ```
 
 ---
 
-## Docker Deployment (Optional, for Hosts with ≥ 1GB RAM)
+## Docker (Optional)
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/LastNever/concord-server/main/docker-compose.yml
-# Edit CONCORD_SERVER_PATH and CONCORD_WEB_SECRET
 docker compose up -d
 ```
+
+Image: `ghcr.io/lastnever/concord-server:latest` (`linux/amd64`, `linux/arm64`).
 
 ---
 
 ## License
 
-Released under the [GNU General Public License v3.0](LICENSE).
+[GNU General Public License v3.0](LICENSE)

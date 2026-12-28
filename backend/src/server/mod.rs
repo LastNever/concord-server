@@ -15,7 +15,9 @@ use chrono::Utc;
 use serde::Deserialize;
 
 use crate::auth::{generate_random_secret, AuthManager};
-use crate::certs::{CertManager, IssueAcmeRequest, SelfSignedRequest, UploadCertRequest};
+use crate::certs::{
+    CertManager, IssueAcmeRequest, LocalSyncCertRequest, SelfSignedRequest, UploadCertRequest,
+};
 use crate::config::AppConfig;
 use crate::core::CoreManager;
 use crate::crypto::{
@@ -27,8 +29,11 @@ use crate::synth::{
 };
 use crate::sysinfo::{
     apply_bbr_and_quic_tuning, apply_port_hopping_rules, build_firewall_guide, collect_metrics,
+    sync_inbound_firewall, FirewallActionResult,
 };
-use crate::updater::{check_upstream_update, upgrade_core, CoreUpgradeRequest};
+use crate::updater::{
+    check_panel_update, check_upstream_update, upgrade_core, upgrade_panel, CoreUpgradeRequest,
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -55,6 +60,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/crypto/password", post(gen_password))
         .route("/api/certs", get(list_certs))
         .route("/api/certs/acme", post(issue_acme_cert))
+        .route("/api/certs/local-sync", post(link_local_cert))
         .route("/api/certs/manual", post(upload_manual_cert))
         .route("/api/certs/self-signed", post(create_self_signed_cert))
         .route("/api/certs/{domain}/renew", post(renew_cert))
@@ -69,6 +75,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/core/status", get(get_core_status))
         .route("/api/core/update-check", get(check_core_update))
         .route("/api/core/upgrade", post(handle_core_upgrade))
+        .route("/api/panel/update-check", get(handle_panel_update_check))
+        .route("/api/panel/upgrade", post(handle_panel_upgrade))
         .route("/api/core/reload", post(reload_core))
         .route("/api/core/restart", post(restart_core))
         .route("/api/core/config", get(get_core_config))
@@ -278,11 +286,18 @@ async fn create_inbound(
     };
 
     let (check, reload_res) = state.core.apply_and_reload().await;
+    let snap = state.store.snapshot();
+    let firewall = if snap.settings.auto_manage_firewall {
+        sync_inbound_firewall(None, Some(&created), &snap.inbounds)
+    } else {
+        FirewallActionResult::default()
+    };
     Json(serde_json::json!({
         "inbound": created,
         "reloaded": reload_res.is_ok(),
         "reloadError": reload_res.err().unwrap_or_default(),
         "check": check,
+        "firewall": firewall,
     }))
     .into_response()
 }
@@ -295,7 +310,7 @@ async fn update_inbound(
     if let Err(e) = normalize_and_validate_inbound(&mut incoming) {
         return err_json(StatusCode::BAD_REQUEST, &e);
     }
-    let updated = match state.store.update(|d| {
+    let (previous, updated) = match state.store.update(|d| {
         if d.inbounds
             .iter()
             .any(|i| i.id != id && i.name == incoming.name)
@@ -305,22 +320,30 @@ async fn update_inbound(
         let Some(slot) = d.inbounds.iter_mut().find(|i| i.id == id) else {
             return Err("inbound not found".into());
         };
+        let prev = slot.clone();
         incoming.id = slot.id.clone();
         incoming.created_at = slot.created_at;
         incoming.updated_at = Utc::now();
         *slot = incoming.clone();
-        Ok(incoming)
+        Ok((prev, incoming))
     }) {
-        Ok(i) => i,
+        Ok(pair) => pair,
         Err(e) => return err_json(StatusCode::BAD_REQUEST, &e),
     };
 
     let (check, reload_res) = state.core.apply_and_reload().await;
+    let snap = state.store.snapshot();
+    let firewall = if snap.settings.auto_manage_firewall {
+        sync_inbound_firewall(Some(&previous), Some(&updated), &snap.inbounds)
+    } else {
+        FirewallActionResult::default()
+    };
     Json(serde_json::json!({
         "inbound": updated,
         "reloaded": reload_res.is_ok(),
         "reloadError": reload_res.err().unwrap_or_default(),
         "check": check,
+        "firewall": firewall,
     }))
     .into_response()
 }
@@ -329,23 +352,29 @@ async fn delete_inbound(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(e) = state.store.update(|d| {
-        let before = d.inbounds.len();
-        d.inbounds.retain(|i| i.id != id);
-        if d.inbounds.len() == before {
+    let removed = match state.store.update(|d| {
+        let Some(idx) = d.inbounds.iter().position(|i| i.id == id) else {
             return Err("inbound not found".into());
-        }
-        Ok(())
+        };
+        Ok(d.inbounds.remove(idx))
     }) {
-        return err_json(StatusCode::NOT_FOUND, &e);
-    }
+        Ok(item) => item,
+        Err(e) => return err_json(StatusCode::NOT_FOUND, &e),
+    };
 
     let (check, reload_res) = state.core.apply_and_reload().await;
+    let snap = state.store.snapshot();
+    let firewall = if snap.settings.auto_manage_firewall {
+        sync_inbound_firewall(Some(&removed), None, &snap.inbounds)
+    } else {
+        FirewallActionResult::default()
+    };
     Json(serde_json::json!({
         "ok": true,
         "reloaded": reload_res.is_ok(),
         "reloadError": reload_res.err().unwrap_or_default(),
         "check": check,
+        "firewall": firewall,
     }))
     .into_response()
 }
@@ -354,24 +383,32 @@ async fn toggle_inbound(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    let toggled = match state.store.update(|d| {
+    let (previous, toggled) = match state.store.update(|d| {
         let Some(slot) = d.inbounds.iter_mut().find(|i| i.id == id) else {
             return Err("inbound not found".into());
         };
+        let prev = slot.clone();
         slot.enabled = !slot.enabled;
         slot.updated_at = Utc::now();
-        Ok(slot.clone())
+        Ok((prev, slot.clone()))
     }) {
-        Ok(i) => i,
+        Ok(pair) => pair,
         Err(e) => return err_json(StatusCode::NOT_FOUND, &e),
     };
 
     let (check, reload_res) = state.core.apply_and_reload().await;
+    let snap = state.store.snapshot();
+    let firewall = if snap.settings.auto_manage_firewall {
+        sync_inbound_firewall(Some(&previous), Some(&toggled), &snap.inbounds)
+    } else {
+        FirewallActionResult::default()
+    };
     Json(serde_json::json!({
         "inbound": toggled,
         "reloaded": reload_res.is_ok(),
         "reloadError": reload_res.err().unwrap_or_default(),
         "check": check,
+        "firewall": firewall,
     }))
     .into_response()
 }
@@ -437,6 +474,16 @@ async fn issue_acme_cert(
     Json(req): Json<IssueAcmeRequest>,
 ) -> Response {
     match state.certs.issue_acme(req).await {
+        Ok(view) => Json(serde_json::json!({ "cert": view })).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+async fn link_local_cert(
+    State(state): State<AppState>,
+    Json(req): Json<LocalSyncCertRequest>,
+) -> Response {
+    match state.certs.link_local_cert(req) {
         Ok(view) => Json(serde_json::json!({ "cert": view })).into_response(),
         Err(e) => err_json(StatusCode::BAD_REQUEST, &e),
     }
@@ -586,6 +633,28 @@ async fn handle_core_upgrade(
     Json(req): Json<CoreUpgradeRequest>,
 ) -> Response {
     match upgrade_core(&state.core, &state.cfg, req).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+async fn handle_panel_update_check(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let proxy = q.get("proxy").map(String::as_str).unwrap_or("");
+    let mirror = q.get("mirror").map(String::as_str).unwrap_or("");
+    match check_panel_update(&state.cfg, proxy, mirror).await {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, &e),
+    }
+}
+
+async fn handle_panel_upgrade(
+    State(state): State<AppState>,
+    Json(req): Json<CoreUpgradeRequest>,
+) -> Response {
+    match upgrade_panel(&state.cfg, req).await {
         Ok(res) => Json(res).into_response(),
         Err(e) => err_json(StatusCode::BAD_REQUEST, &e),
     }

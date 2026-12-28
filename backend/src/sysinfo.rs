@@ -86,6 +86,17 @@ pub struct FirewallGuide {
     pub port_hopping_commands: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FirewallActionResult {
+    pub managed: bool,
+    pub backend: String,
+    pub opened: Vec<String>,
+    pub closed: Vec<String>,
+    pub warnings: Vec<String>,
+    #[serde(rename = "cloudHint")]
+    pub cloud_hint: bool,
+}
+
 pub fn collect_metrics() -> SystemMetrics {
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -315,48 +326,300 @@ pub fn apply_port_hopping_rules(inbounds: &[Inbound]) -> Result<Vec<String>, Str
         let hop_colon = inb.port_hopping.trim().replace('-', ":");
         let target_port = inb.port.split([',', '-']).next().unwrap_or("443").trim();
         for tool in ["iptables", "ip6tables"] {
-            // Check first (-C) so we don't duplicate rules
-            let exists = Command::new(tool)
-                .args([
-                    "-t",
-                    "nat",
-                    "-C",
-                    "PREROUTING",
-                    "-p",
-                    "udp",
-                    "--dport",
-                    &hop_colon,
-                    "-j",
-                    "REDIRECT",
-                    "--to-ports",
-                    target_port,
-                ])
-                .output()
-                .is_ok_and(|o| o.status.success());
-            if !exists {
-                let res = Command::new(tool)
-                    .args([
-                        "-t",
-                        "nat",
-                        "-A",
-                        "PREROUTING",
-                        "-p",
-                        "udp",
-                        "--dport",
-                        &hop_colon,
-                        "-j",
-                        "REDIRECT",
-                        "--to-ports",
-                        target_port,
-                    ])
-                    .output();
-                if res.is_ok_and(|o| o.status.success()) {
-                    applied.push(format!("{tool}: udp {hop_colon} -> {target_port}"));
-                }
+            if ensure_nat_redirect(tool, &hop_colon, target_port) {
+                applied.push(format!("{tool}: udp {hop_colon} -> {target_port}"));
             }
         }
     }
+    persist_iptables_if_available();
     Ok(applied)
+}
+
+/// Automatically reconcile host firewall rules when an inbound is added, updated, toggled, or deleted.
+/// Never opens loopback-only inbounds, and never closes a port still used by another enabled inbound.
+pub fn sync_inbound_firewall(
+    previous: Option<&Inbound>,
+    current: Option<&Inbound>,
+    all_enabled_after: &[Inbound],
+) -> FirewallActionResult {
+    let mut res = FirewallActionResult::default();
+    if !cfg!(target_os = "linux") || !is_root_user() {
+        return res;
+    }
+
+    let backend = detect_firewall_backend();
+    res.managed = true;
+    res.backend = backend.to_string();
+
+    let prev_specs = previous
+        .filter(|i| i.enabled && is_public_listen(&i.listen))
+        .map(inbound_port_specs)
+        .unwrap_or_default();
+    let curr_specs = current
+        .filter(|i| i.enabled && is_public_listen(&i.listen))
+        .map(inbound_port_specs)
+        .unwrap_or_default();
+
+    // Ports still needed by ANY enabled inbound after the change
+    let mut active_set: Vec<(String, String)> = Vec::new();
+    for inb in all_enabled_after
+        .iter()
+        .filter(|i| i.enabled && is_public_listen(&i.listen))
+    {
+        for (proto, port) in inbound_port_specs(inb) {
+            if !active_set.iter().any(|x| x.0 == proto && x.1 == port) {
+                active_set.push((proto, port));
+            }
+        }
+    }
+
+    // 1. Open new ports
+    for (proto, port) in &curr_specs {
+        if prev_specs.iter().any(|p| p.0 == *proto && p.1 == *port) {
+            continue;
+        }
+        match open_host_port(backend, proto, port) {
+            Ok(()) => {
+                res.opened.push(format!("{port}/{proto}"));
+                res.cloud_hint = true;
+            }
+            Err(e) => res.warnings.push(format!("open {port}/{proto}: {e}")),
+        }
+    }
+
+    // Open NAT redirect if port hopping is configured on current enabled inbound
+    if let Some(inb) = current.filter(|i| i.enabled && is_public_listen(&i.listen)) {
+        if !inb.port_hopping.trim().is_empty() {
+            let hop_colon = inb.port_hopping.trim().replace('-', ":");
+            let target_port = inb.port.split([',', '-']).next().unwrap_or("443").trim();
+            for tool in ["iptables", "ip6tables"] {
+                let _ = ensure_nat_redirect(tool, &hop_colon, target_port);
+            }
+        }
+    }
+
+    // 2. Close removed/disabled ports that are no longer used by any other enabled inbound
+    for (proto, port) in &prev_specs {
+        if active_set.iter().any(|a| a.0 == *proto && a.1 == *port) {
+            continue;
+        }
+        match close_host_port(backend, proto, port) {
+            Ok(()) => {
+                res.closed.push(format!("{port}/{proto}"));
+                res.cloud_hint = true;
+            }
+            Err(e) => res.warnings.push(format!("close {port}/{proto}: {e}")),
+        }
+    }
+
+    // Remove NAT redirect if port hopping was removed/disabled
+    if let Some(prev) = previous.filter(|i| i.enabled && !i.port_hopping.trim().is_empty()) {
+        let still_hopped = all_enabled_after.iter().any(|i| {
+            i.enabled
+                && i.port_hopping.trim() == prev.port_hopping.trim()
+                && i.port.trim() == prev.port.trim()
+        });
+        if !still_hopped {
+            let hop_colon = prev.port_hopping.trim().replace('-', ":");
+            let target_port = prev.port.split([',', '-']).next().unwrap_or("443").trim();
+            for tool in ["iptables", "ip6tables"] {
+                remove_nat_redirect(tool, &hop_colon, target_port);
+            }
+        }
+    }
+
+    if backend == "iptables" && (!res.opened.is_empty() || !res.closed.is_empty()) {
+        persist_iptables_if_available();
+    }
+
+    res
+}
+
+fn is_public_listen(listen: &str) -> bool {
+    let l = listen.trim();
+    l != "127.0.0.1" && l != "::1" && l != "localhost"
+}
+
+fn inbound_port_specs(inb: &Inbound) -> Vec<(String, String)> {
+    let mut specs = Vec::new();
+    let port = inb.port.trim().to_string();
+    if port.is_empty() {
+        return specs;
+    }
+    match inb.protocol {
+        ProtocolType::Hysteria2 | ProtocolType::Tuic => {
+            specs.push(("udp".into(), port));
+        }
+        ProtocolType::Shadowsocks => {
+            specs.push(("tcp".into(), port.clone()));
+            if inb.udp {
+                specs.push(("udp".into(), port));
+            }
+        }
+        ProtocolType::Naive if inb.networks.iter().any(|n| n == "udp") => {
+            specs.push(("tcp".into(), port.clone()));
+            specs.push(("udp".into(), port));
+        }
+        _ => {
+            specs.push(("tcp".into(), port));
+        }
+    }
+    if !inb.port_hopping.trim().is_empty() {
+        specs.push(("udp".into(), inb.port_hopping.trim().to_string()));
+    }
+    specs
+}
+
+fn detect_firewall_backend() -> &'static str {
+    if let Ok(out) = Command::new("ufw").arg("status").output() {
+        if out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("Status: active")
+        {
+            return "ufw";
+        }
+    }
+    if let Ok(out) = Command::new("firewall-cmd").arg("--state").output() {
+        if out.status.success()
+            && String::from_utf8_lossy(&out.stdout).trim() == "running"
+        {
+            return "firewalld";
+        }
+    }
+    if Command::new("iptables").arg("--version").output().is_ok() {
+        return "iptables";
+    }
+    "none"
+}
+
+fn open_host_port(backend: &str, proto: &str, port: &str) -> Result<(), String> {
+    let colon_port = port.replace('-', ":");
+    match backend {
+        "ufw" => {
+            let out = Command::new("ufw")
+                .args(["allow", &format!("{colon_port}/{proto}")])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            }
+        }
+        "firewalld" => {
+            for permanent in [false, true] {
+                let mut cmd = Command::new("firewall-cmd");
+                if permanent {
+                    cmd.arg("--permanent");
+                }
+                let out = cmd
+                    .arg(format!("--add-port={port}/{proto}"))
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                if !out.status.success() {
+                    return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                }
+            }
+            Ok(())
+        }
+        "iptables" => {
+            for tool in ["iptables", "ip6tables"] {
+                let exists = Command::new(tool)
+                    .args(["-C", "INPUT", "-p", proto, "--dport", &colon_port, "-j", "ACCEPT"])
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+                if !exists {
+                    // Insert at top of INPUT (-I INPUT 1) so it precedes any default REJECT/DROP rule (e.g. Oracle Ubuntu images!)
+                    let _ = Command::new(tool)
+                        .args(["-I", "INPUT", "1", "-p", proto, "--dport", &colon_port, "-j", "ACCEPT"])
+                        .output();
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn close_host_port(backend: &str, proto: &str, port: &str) -> Result<(), String> {
+    let colon_port = port.replace('-', ":");
+    match backend {
+        "ufw" => {
+            let out = Command::new("ufw")
+                .args(["delete", "allow", &format!("{colon_port}/{proto}")])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            }
+        }
+        "firewalld" => {
+            for permanent in [false, true] {
+                let mut cmd = Command::new("firewall-cmd");
+                if permanent {
+                    cmd.arg("--permanent");
+                }
+                let _ = cmd.arg(format!("--remove-port={port}/{proto}")).output();
+            }
+            Ok(())
+        }
+        "iptables" => {
+            for tool in ["iptables", "ip6tables"] {
+                // Remove all matching duplicates cleanly
+                for _ in 0..4 {
+                    let ok = Command::new(tool)
+                        .args(["-D", "INPUT", "-p", proto, "--dport", &colon_port, "-j", "ACCEPT"])
+                        .output()
+                        .is_ok_and(|o| o.status.success());
+                    if !ok {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn ensure_nat_redirect(tool: &str, hop_colon: &str, target_port: &str) -> bool {
+    let exists = Command::new(tool)
+        .args([
+            "-t", "nat", "-C", "PREROUTING", "-p", "udp", "--dport", hop_colon,
+            "-j", "REDIRECT", "--to-ports", target_port,
+        ])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if exists {
+        return false;
+    }
+    Command::new(tool)
+        .args([
+            "-t", "nat", "-A", "PREROUTING", "-p", "udp", "--dport", hop_colon,
+            "-j", "REDIRECT", "--to-ports", target_port,
+        ])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn remove_nat_redirect(tool: &str, hop_colon: &str, target_port: &str) {
+    for _ in 0..4 {
+        let ok = Command::new(tool)
+            .args([
+                "-t", "nat", "-D", "PREROUTING", "-p", "udp", "--dport", hop_colon,
+                "-j", "REDIRECT", "--to-ports", target_port,
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !ok {
+            break;
+        }
+    }
+}
+
+fn persist_iptables_if_available() {
+    let _ = Command::new("netfilter-persistent").arg("save").output();
 }
 
 fn read_trimmed(path: &str) -> Option<String> {

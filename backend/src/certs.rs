@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use tracing::{info, warn};
 
@@ -55,6 +56,19 @@ pub struct UploadCertRequest {
 #[derive(Debug, Clone, Deserialize)]
 pub struct SelfSignedRequest {
     pub domain: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LocalSyncCertRequest {
+    pub domain: String,
+    /// Host path to certificate file (e.g. /data/1panel/www/sites/example.com/ssl/fullchain.pem)
+    #[serde(rename = "sourceCertPath")]
+    pub source_cert_path: String,
+    /// Host path to private key file (e.g. /data/1panel/www/sites/example.com/ssl/privkey.pem)
+    #[serde(rename = "sourceKeyPath")]
+    pub source_key_path: String,
+    #[serde(default = "default_true", rename = "autoRenew")]
+    pub auto_renew: bool,
 }
 
 pub struct CertManager {
@@ -116,6 +130,8 @@ impl CertManager {
             dns_provider: String::new(),
             auto_renew: false,
             email: String::new(),
+            source_cert_path: String::new(),
+            source_key_path: String::new(),
             created_at: now,
             last_renewed_at: Some(now),
             last_error: String::new(),
@@ -138,12 +154,99 @@ impl CertManager {
             dns_provider: String::new(),
             auto_renew: false,
             email: String::new(),
+            source_cert_path: String::new(),
+            source_key_path: String::new(),
             created_at: now,
             last_renewed_at: Some(now),
             last_error: String::new(),
         };
         self.upsert_meta(meta.clone())?;
         Ok(self.build_view(meta))
+    }
+
+    /// Link an existing certificate pair maintained on the host (e.g. by 1Panel, Nginx, Caddy,
+    /// or Certbot). Files are atomically copied into `<concord_dir>/certs/<domain>/` as regular
+    /// files so Concord can read and hot-reload them without violating symlink/containment rules,
+    /// and a background watcher re-syncs whenever the source files change.
+    pub fn link_local_cert(&self, req: LocalSyncCertRequest) -> Result<CertView, String> {
+        let domain = sanitize_domain(&req.domain)?;
+        let src_cert = PathBuf::from(req.source_cert_path.trim());
+        let src_key = PathBuf::from(req.source_key_path.trim());
+        if !src_cert.is_file() {
+            return Err(format!("certificate file not found: {}", src_cert.display()));
+        }
+        if !src_key.is_file() {
+            return Err(format!("private key file not found: {}", src_key.display()));
+        }
+        let cert_bytes = fs::read(&src_cert)
+            .map_err(|e| format!("read {}: {e}", src_cert.display()))?;
+        let key_bytes = fs::read(&src_key)
+            .map_err(|e| format!("read {}: {e}", src_key.display()))?;
+
+        let info = inspect_cert_pem(&cert_bytes)?;
+        let key_str = String::from_utf8_lossy(&key_bytes);
+        if !key_str.contains("PRIVATE KEY") {
+            return Err("source key file does not appear to contain a PEM PRIVATE KEY".into());
+        }
+        self.write_pair(&domain, &cert_bytes, &key_bytes)?;
+
+        let now = Utc::now();
+        let meta = ManagedCert {
+            domain,
+            provider: "local-sync".into(),
+            dns_provider: String::new(),
+            auto_renew: req.auto_renew,
+            email: String::new(),
+            source_cert_path: src_cert.to_string_lossy().to_string(),
+            source_key_path: src_key.to_string_lossy().to_string(),
+            created_at: now,
+            last_renewed_at: Some(now),
+            last_error: String::new(),
+        };
+        self.upsert_meta(meta.clone())?;
+        let mut view = self.build_view(meta);
+        view.info = Some(info);
+        Ok(view)
+    }
+
+    /// Re-sync a local-sync certificate from its configured host paths if changed (or forced).
+    pub fn sync_local_cert(&self, domain_raw: &str, force: bool) -> Result<(CertView, bool), String> {
+        let domain = sanitize_domain(domain_raw)?;
+        let meta = self
+            .store
+            .snapshot()
+            .certs
+            .into_iter()
+            .find(|c| c.domain == domain)
+            .ok_or_else(|| format!("certificate {domain} not found"))?;
+        if meta.provider != "local-sync" {
+            return Err(format!("certificate {domain} is not a local-sync certificate"));
+        }
+        let cert_bytes = fs::read(&meta.source_cert_path)
+            .map_err(|e| format!("read {}: {e}", meta.source_cert_path))?;
+        let key_bytes = fs::read(&meta.source_key_path)
+            .map_err(|e| format!("read {}: {e}", meta.source_key_path))?;
+        let _ = inspect_cert_pem(&cert_bytes)?;
+
+        let dir = self.domain_dir(&domain);
+        let changed = force
+            || file_sha256(&dir.join("fullchain.pem")) != Some(Sha256::digest(&cert_bytes).to_vec())
+            || file_sha256(&dir.join("privkey.pem")) != Some(Sha256::digest(&key_bytes).to_vec());
+
+        if changed {
+            self.write_pair(&domain, &cert_bytes, &key_bytes)?;
+            let updated = self.store.update(|d| {
+                if let Some(c) = d.certs.iter_mut().find(|c| c.domain == domain) {
+                    c.last_renewed_at = Some(Utc::now());
+                    c.last_error.clear();
+                    return Ok(c.clone());
+                }
+                Err("certificate not found".into())
+            })?;
+            return Ok((self.build_view(updated), true));
+        }
+
+        Ok((self.build_view(meta), false))
     }
 
     pub async fn issue_acme(&self, req: IssueAcmeRequest) -> Result<CertView, String> {
@@ -231,6 +334,8 @@ impl CertManager {
             dns_provider: req.dns_provider,
             auto_renew: req.auto_renew,
             email: req.email,
+            source_cert_path: String::new(),
+            source_key_path: String::new(),
             created_at: now,
             last_renewed_at: Some(now),
             last_error: String::new(),
@@ -241,6 +346,18 @@ impl CertManager {
 
     pub async fn renew(&self, domain_raw: &str) -> Result<CertView, String> {
         let domain = sanitize_domain(domain_raw)?;
+        if let Some(meta) = self
+            .store
+            .snapshot()
+            .certs
+            .into_iter()
+            .find(|c| c.domain == domain)
+        {
+            if meta.provider == "local-sync" {
+                let (view, _) = self.sync_local_cert(&domain, true)?;
+                return Ok(view);
+            }
+        }
         let acme_bin = find_acme_sh()
             .ok_or_else(|| "acme.sh is not installed on this server".to_string())?;
 
@@ -299,34 +416,54 @@ impl CertManager {
         })
     }
 
-    /// Background scheduler: checks once every 12 hours and auto-renews ACME certs
-    /// with fewer than 30 days remaining. Concord automatically hot-reloads the
-    /// updated PEM files inside its home dir with zero downtime.
+    /// Background scheduler:
+    /// - Every 1 hour: re-syncs any `local-sync` certs whose host source files changed (e.g. 1Panel renewal).
+    /// - Every 12 hours: auto-renews `acme-*` certs with <= 30 days remaining.
     pub fn start_auto_renewer(self: &Arc<Self>) {
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(12 * 3600));
-            interval.tick().await; // skip immediate tick on boot
+            let mut tick_count: u64 = 0;
+            let mut interval = tokio::time::interval(Duration::from_secs(3600));
+            interval.tick().await;
             loop {
                 interval.tick().await;
+                tick_count += 1;
                 let views = mgr.list();
-                for v in views {
-                    if !v.meta.auto_renew || !v.meta.provider.starts_with("acme-") {
-                        continue;
+
+                for v in &views {
+                    if v.meta.provider == "local-sync" && v.meta.auto_renew {
+                        match mgr.sync_local_cert(&v.meta.domain, false) {
+                            Ok((_, true)) => {
+                                info!(
+                                    "Synced updated local certificate for {} into Concord home dir.",
+                                    v.meta.domain
+                                );
+                            }
+                            Ok((_, false)) => {}
+                            Err(e) => warn!("Local cert sync failed for {}: {e}", v.meta.domain),
+                        }
                     }
-                    let needs_renew = match &v.info {
-                        Some(info) => info.days_remaining <= 30 || info.expired,
-                        None => true,
-                    };
-                    if needs_renew {
-                        info!("Auto-renewing ACME certificate for {}...", v.meta.domain);
-                        if let Err(e) = mgr.renew(&v.meta.domain).await {
-                            warn!("Auto-renew failed for {}: {e}", v.meta.domain);
-                        } else {
-                            info!(
-                                "Certificate {} renewed and atomically installed into Concord home dir.",
-                                v.meta.domain
-                            );
+                }
+
+                if tick_count % 12 == 0 {
+                    for v in &views {
+                        if !v.meta.auto_renew || !v.meta.provider.starts_with("acme-") {
+                            continue;
+                        }
+                        let needs_renew = match &v.info {
+                            Some(info) => info.days_remaining <= 30 || info.expired,
+                            None => true,
+                        };
+                        if needs_renew {
+                            info!("Auto-renewing ACME certificate for {}...", v.meta.domain);
+                            if let Err(e) = mgr.renew(&v.meta.domain).await {
+                                warn!("Auto-renew failed for {}: {e}", v.meta.domain);
+                            } else {
+                                info!(
+                                    "Certificate {} renewed and atomically installed into Concord home dir.",
+                                    v.meta.domain
+                                );
+                            }
                         }
                     }
                 }
@@ -458,4 +595,9 @@ fn default_ca() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn file_sha256(path: &Path) -> Option<Vec<u8>> {
+    let bytes = fs::read(path).ok()?;
+    Some(Sha256::digest(&bytes).to_vec())
 }

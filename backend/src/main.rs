@@ -113,6 +113,7 @@ async fn async_main(cfg: AppConfig) {
     }
 
     core.start_traffic_collector();
+    concord_serverd::updater::start_core_auto_updater(core.clone(), cfg.clone(), store.clone());
 
     let bind_addr = cfg.bind_addr();
     let app_state = AppState {

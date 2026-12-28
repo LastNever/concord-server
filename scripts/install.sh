@@ -297,6 +297,26 @@ if [[ "$INSTALL_ACME" -eq 1 ]]; then
   fi
 fi
 
+# Auto-open panel port in host firewall when binding publicly
+PANEL_FW_MSG=""
+if [[ "$BIND_HOST" != "127.0.0.1" && "$BIND_HOST" != "::1" && "$BIND_HOST" != "localhost" ]]; then
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    ufw allow "${WEB_PORT}/tcp" >/dev/null 2>&1 && PANEL_FW_MSG="ufw (${WEB_PORT}/tcp)"
+  elif command -v firewall-cmd >/dev/null 2>&1 && [[ "$(firewall-cmd --state 2>/dev/null || true)" == "running" ]]; then
+    firewall-cmd --add-port="${WEB_PORT}/tcp" >/dev/null 2>&1 || true
+    firewall-cmd --permanent --add-port="${WEB_PORT}/tcp" >/dev/null 2>&1 && PANEL_FW_MSG="firewalld (${WEB_PORT}/tcp)"
+  elif command -v iptables >/dev/null 2>&1; then
+    for ipt in iptables ip6tables; do
+      command -v "$ipt" >/dev/null 2>&1 || continue
+      if ! "$ipt" -C INPUT -p tcp --dport "$WEB_PORT" -j ACCEPT 2>/dev/null; then
+        "$ipt" -I INPUT 1 -p tcp --dport "$WEB_PORT" -j ACCEPT 2>/dev/null || true
+      fi
+    done
+    command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save >/dev/null 2>&1 || true
+    PANEL_FW_MSG="iptables (${WEB_PORT}/tcp)"
+  fi
+fi
+
 # Install hardened systemd unit with 512MB VPS memory guardrails
 if [[ "$HAS_SYSTEMD" -eq 1 ]]; then
   cat > "$SERVICE_FILE" <<EOF
@@ -348,12 +368,15 @@ PUBLIC_IP="$(curl -fsS --connect-timeout 3 https://api.ipify.org 2>/dev/null || 
 echo ""
 echo "========================================================================="
 ok "Concord Server installation complete!"
-echo "  Panel URL   : http://${PUBLIC_IP}:${WEB_PORT}${BASE_PATH}"
+echo "  Panel URL   : http://${PUBLIC_IP}:${WEB_PORT}${BASE_PATH}/"
 if [[ "$BIND_HOST" == "127.0.0.1" ]]; then
-  echo "  SSH Tunnel  : ssh -L ${WEB_PORT}:127.0.0.1:${WEB_PORT} root@${PUBLIC_IP}"
+  echo "  SSH Tunnel  : ssh -N -L ${WEB_PORT}:127.0.0.1:${WEB_PORT} root@${PUBLIC_IP}"
+else
+  [[ -n "$PANEL_FW_MSG" ]] && echo "  Firewall    : Opened ${PANEL_FW_MSG} automatically"
+  echo "  Cloud Note  : If using Oracle OCI / AWS / Aliyun / Tencent Cloud, also allow TCP ${WEB_PORT} in your cloud Security List / Security Group."
 fi
 echo "  Panel Secret: ${SECRET_DISPLAY}"
 echo "  Config Env  : ${ENV_FILE}"
 echo "  Data Dir    : ${DATA_DIR}"
-echo "  CLI Helper  : concord-server (status | restart | logs | info | bbr | upgrade | uninstall)"
+echo "  CLI Helper  : concord-server (status | restart | logs | info | upgrade-core | upgrade | uninstall)"
 echo "========================================================================="

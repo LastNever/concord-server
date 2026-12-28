@@ -314,12 +314,12 @@ export function DashboardPage({
         <div className="cs-card p-5 flex flex-col justify-between gap-3">
           <div>
             <h3 className="text-sm font-bold">
-              {lang === 'zh' ? '512MB 小内存 VPS 护航' : 'Low-RAM VPS Guardrails'}
+              {lang === 'zh' ? '网络与证书维护' : 'Network & Certificates'}
             </h3>
             <p className="text-xs text-[var(--text-muted)] mt-1.5 leading-relaxed">
               {lang === 'zh'
-                ? '全栈 Rust + jemalloc 低驻留配置，空闲仅占 ~25 MiB 内存。建议开启 BBR + QUIC 缓冲区优化并绑定域名的 ACME 自动续期证书。'
-                : 'Full-stack Rust + low-RSS jemalloc (~25 MiB idle). Enable BBR + QUIC buffer tuning and ACME auto-renewal for peak throughput.'}
+                ? '可在此快速启用内核 BBR 与 QUIC 缓冲区参数，或管理 TLS 证书（支持 ACME 自动续期与同步本机 1Panel / Nginx 已有证书目录）。'
+                : 'Enable kernel BBR and QUIC buffer tuning, or manage TLS certificates via ACME auto-renewal or local host directory sync.'}
             </p>
           </div>
           <div className="flex flex-col gap-2">
@@ -336,7 +336,7 @@ export function DashboardPage({
               onClick={() => onNavigate('certs')}
               className="w-full py-2 rounded-xl text-xs font-semibold bg-[var(--bg-tonal)] hover:bg-[var(--bg-tonal-hover)] transition"
             >
-              {lang === 'zh' ? '管理 TLS / ACME 证书' : 'Manage TLS / ACME Certs'}
+              {lang === 'zh' ? '管理 TLS 证书' : 'Manage TLS Certificates'}
             </button>
           </div>
         </div>

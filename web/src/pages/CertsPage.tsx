@@ -8,12 +8,16 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
   const { t, lang } = useI18n();
   const [certs, setCerts] = useState<CertView[]>([]);
   const [acmeAvailable, setAcmeAvailable] = useState(false);
-  const [mode, setMode] = useState<'acme-http' | 'acme-dns' | 'self-signed' | 'manual'>('acme-dns');
+  const [mode, setMode] = useState<'local-sync' | 'acme-dns' | 'acme-http' | 'self-signed' | 'manual'>(
+    'acme-dns'
+  );
   const [domain, setDomain] = useState('');
   const [email, setEmail] = useState('');
   const [ca, setCa] = useState('letsencrypt');
   const [dnsProvider, setDnsProvider] = useState('dns_cf');
   const [dnsEnvText, setDnsEnvText] = useState('CF_Token=');
+  const [sourceCertPath, setSourceCertPath] = useState('');
+  const [sourceKeyPath, setSourceKeyPath] = useState('');
   const [certPem, setCertPem] = useState('');
   const [keyPem, setKeyPem] = useState('');
   const [busy, setBusy] = useState(false);
@@ -41,6 +45,13 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
     try {
       if (mode === 'self-signed') {
         await api.createSelfSigned(domain.trim());
+      } else if (mode === 'local-sync') {
+        await api.linkLocalCert({
+          domain: domain.trim(),
+          sourceCertPath: sourceCertPath.trim(),
+          sourceKeyPath: sourceKeyPath.trim(),
+          autoRenew: true,
+        });
       } else if (mode === 'manual') {
         await api.saveManualCert({ domain: domain.trim(), certPem, keyPem });
       } else {
@@ -69,6 +80,8 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
           : 'Certificate installed into Concord home dir'
       );
       setDomain('');
+      setSourceCertPath('');
+      setSourceKeyPath('');
       setCertPem('');
       setKeyPem('');
       await load();
@@ -129,10 +142,11 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
         <div className="flex flex-wrap gap-2 text-xs">
           {(
             [
-              ['acme-dns', 'ACME DNS-01 (推荐 · 无需开 80 端口)'],
-              ['acme-http', 'ACME HTTP-01 (Standalone :80)'],
-              ['self-signed', 'ECDSA 自签证书 (QUIC 秒开)'],
-              ['manual', '手动导入 PEM'],
+              ['acme-dns', 'ACME DNS-01（免开 80 端口）'],
+              ['acme-http', 'ACME HTTP-01 (:80)'],
+              ['local-sync', '本机已有证书目录（1Panel / Nginx）'],
+              ['self-signed', 'ECDSA 自签证书'],
+              ['manual', '手动粘贴 PEM'],
             ] as const
           ).map(([k, label]) => (
             <button
@@ -213,6 +227,37 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
                   className="cs-input font-mono"
                   value={dnsEnvText}
                   onChange={(e) => setDnsEnvText(e.target.value)}
+                />
+              </label>
+            </>
+          )}
+
+          {mode === 'local-sync' && (
+            <>
+              <label className="space-y-1 sm:col-span-2">
+                <span>
+                  {lang === 'zh'
+                    ? '宿主机证书文件路径（如 1Panel: /data/1panel/www/sites/<域名>/ssl/fullchain.pem）'
+                    : 'Host Certificate File Path (fullchain.pem)'}
+                </span>
+                <input
+                  className="cs-input font-mono"
+                  placeholder="/data/1panel/www/sites/example.com/ssl/fullchain.pem"
+                  value={sourceCertPath}
+                  onChange={(e) => setSourceCertPath(e.target.value)}
+                />
+              </label>
+              <label className="space-y-1 sm:col-span-2">
+                <span>
+                  {lang === 'zh'
+                    ? '宿主机私钥文件路径（如 /data/1panel/www/sites/<域名>/ssl/privkey.pem）'
+                    : 'Host Private Key File Path (privkey.pem)'}
+                </span>
+                <input
+                  className="cs-input font-mono"
+                  placeholder="/data/1panel/www/sites/example.com/ssl/privkey.pem"
+                  value={sourceKeyPath}
+                  onChange={(e) => setSourceKeyPath(e.target.value)}
                 />
               </label>
             </>
@@ -300,20 +345,26 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
               </div>
 
               <div className="text-[11px] font-mono text-[var(--text-muted)] cs-tonal p-2.5 truncate">
-                {c.certPath}
+                {c.provider === 'local-sync' && c.sourceCertPath
+                  ? `src: ${c.sourceCertPath}`
+                  : c.certPath}
               </div>
 
               {c.lastError && <p className="text-xs text-rose-500 font-mono">{c.lastError}</p>}
 
               <div className="flex justify-end gap-2">
-                {c.provider.startsWith('acme-') && (
+                {(c.provider.startsWith('acme-') || c.provider === 'local-sync') && (
                   <button
                     disabled={busy}
                     onClick={() => handleRenew(c.domain)}
                     className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--bg-tonal)] hover:bg-[var(--bg-tonal-hover)]"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
-                    {t('renewNow')}
+                    {c.provider === 'local-sync'
+                      ? lang === 'zh'
+                        ? '立即同步'
+                        : 'Sync Now'
+                      : t('renewNow')}
                   </button>
                 )}
                 <button

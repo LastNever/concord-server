@@ -15,9 +15,12 @@ use tracing::{info, warn};
 
 use crate::config::AppConfig;
 use crate::core::CoreManager;
+use crate::store::Store;
 
 const UPSTREAM_REPO: &str = "concord-net/concord";
+const PANEL_REPO: &str = "LastNever/concord-server";
 static UPGRADE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static PANEL_UPGRADE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CoreUpdateInfo {
@@ -64,6 +67,206 @@ pub struct CoreUpgradeResult {
     pub sha256: String,
     #[serde(rename = "corePath")]
     pub core_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PanelUpdateInfo {
+    #[serde(rename = "currentVersion")]
+    pub current_version: String,
+    #[serde(rename = "latestVersion")]
+    pub latest_version: String,
+    #[serde(rename = "updateAvailable")]
+    pub update_available: bool,
+    #[serde(rename = "publishedAt")]
+    pub published_at: String,
+    #[serde(rename = "releaseUrl")]
+    pub release_url: String,
+    #[serde(rename = "releaseNotes")]
+    pub release_notes: String,
+    #[serde(rename = "assetName")]
+    pub asset_name: String,
+    #[serde(rename = "assetSize")]
+    pub asset_size: u64,
+    #[serde(rename = "canSelfUpgrade")]
+    pub can_self_upgrade: bool,
+}
+
+/// Start background scheduler that checks for upstream Concord core updates
+/// when `settings.auto_update_core` is enabled.
+pub fn start_core_auto_updater(core: Arc<CoreManager>, cfg: AppConfig, store: Arc<Store>) {
+    tokio::spawn(async move {
+        let mut elapsed_hours: u32 = 0;
+        let mut interval = tokio::time::interval(Duration::from_secs(3600));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            elapsed_hours = elapsed_hours.saturating_add(1);
+            let settings = store.snapshot().settings;
+            if !settings.auto_update_core {
+                elapsed_hours = 0;
+                continue;
+            }
+            let target_hours = settings.auto_update_interval_hours.clamp(1, 720);
+            if elapsed_hours < target_hours {
+                continue;
+            }
+            elapsed_hours = 0;
+
+            let cur_ver = core.status().concord_version;
+            match check_upstream_update(&cfg, &cur_ver, &settings.update_proxy, &settings.update_mirror).await {
+                Ok(info) if info.update_available => {
+                    info!(
+                        "Auto-update detected newer Concord core {} -> {}; upgrading...",
+                        info.current_version, info.latest_version
+                    );
+                    let req = CoreUpgradeRequest {
+                        version: info.latest_version,
+                        proxy: settings.update_proxy,
+                        mirror: settings.update_mirror,
+                    };
+                    match upgrade_core(&core, &cfg, req).await {
+                        Ok(res) => info!("Auto-upgraded Concord core to {}", res.new_version),
+                        Err(e) => warn!("Auto-upgrade of Concord core failed: {e}"),
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => warn!("Scheduled Concord core update check failed: {e}"),
+            }
+        }
+    });
+}
+
+pub async fn check_panel_update(
+    cfg: &AppConfig,
+    proxy: &str,
+    mirror: &str,
+) -> Result<PanelUpdateInfo, String> {
+    let client = build_http_client(proxy, Duration::from_secs(20))?;
+    let rel = fetch_release_from(&client, PANEL_REPO, "latest").await?;
+    let asset_name = panel_asset_name()?;
+    let asset = rel
+        .assets
+        .iter()
+        .find(|a| a.name == asset_name)
+        .ok_or_else(|| format!("release {} missing asset {asset_name}", rel.tag_name))?;
+    let _ = mirror;
+    Ok(PanelUpdateInfo {
+        current_version: cfg.version.clone(),
+        latest_version: rel.tag_name.clone(),
+        update_available: !versions_match(&cfg.version, &rel.tag_name),
+        published_at: rel.published_at,
+        release_url: rel.html_url,
+        release_notes: rel.body.chars().take(4000).collect(),
+        asset_name: asset.name.clone(),
+        asset_size: asset.size,
+        can_self_upgrade: can_self_upgrade_panel(),
+    })
+}
+
+pub async fn upgrade_panel(
+    cfg: &AppConfig,
+    req: CoreUpgradeRequest,
+) -> Result<CoreUpgradeResult, String> {
+    if !can_self_upgrade_panel() {
+        return Err(
+            "Self-upgrade is only supported on native Linux systemd installs; in Docker, pull the latest image instead."
+                .into(),
+        );
+    }
+    if PANEL_UPGRADE_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("panel upgrade is already in progress".into());
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PANEL_UPGRADE_IN_PROGRESS.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = Guard;
+
+    let client = build_http_client(&req.proxy, Duration::from_secs(180))?;
+    let tag = if req.version.trim().is_empty() {
+        "latest"
+    } else {
+        req.version.trim()
+    };
+    let rel = fetch_release_from(&client, PANEL_REPO, tag).await?;
+    let asset_name = panel_asset_name()?;
+    let asset = rel
+        .assets
+        .iter()
+        .find(|a| a.name == asset_name)
+        .ok_or_else(|| format!("release {} missing asset {asset_name}", rel.tag_name))?;
+    let sums_asset = rel
+        .assets
+        .iter()
+        .find(|a| a.name == "SHA256SUMS")
+        .ok_or_else(|| format!("SHA256SUMS missing in release {}", rel.tag_name))?;
+
+    let asset_url = apply_mirror(&asset.browser_download_url, &req.mirror);
+    let sums_url = apply_mirror(&sums_asset.browser_download_url, &req.mirror);
+
+    let archive_bytes = download_bytes(&client, &asset_url).await?;
+    let sums_text = String::from_utf8(download_bytes(&client, &sums_url).await?)
+        .map_err(|e| format!("invalid UTF-8 in SHA256SUMS: {e}"))?;
+    let expected = find_expected_sha256(&sums_text, &asset.name)
+        .ok_or_else(|| format!("SHA256SUMS does not list {}", asset.name))?;
+    let actual = hex::encode(Sha256::digest(&archive_bytes));
+    if !actual.eq_ignore_ascii_case(&expected) {
+        return Err(format!(
+            "SHA256 verification failed for {} (expected {}, got {})",
+            asset.name, expected, actual
+        ));
+    }
+
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("resolve current executable: {e}"))?;
+    let staging = current_exe.with_extension("new");
+    extract_named_from_targz(&archive_bytes, "concord-serverd", &staging)?;
+    set_executable(&staging);
+
+    let backup = current_exe.with_extension("bak");
+    let _ = fs::remove_file(&backup);
+    fs::rename(&current_exe, &backup).map_err(|e| format!("backup panel binary: {e}"))?;
+    if let Err(e) = fs::rename(&staging, &current_exe) {
+        let _ = fs::rename(&backup, &current_exe);
+        return Err(format!("replace panel binary: {e}"));
+    }
+
+    // Trigger systemd restart shortly after HTTP response is sent
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let _ = Command::new("systemctl")
+            .args(["restart", "concord-server"])
+            .status()
+            .await;
+    });
+
+    Ok(CoreUpgradeResult {
+        ok: true,
+        previous_version: cfg.version.clone(),
+        new_version: rel.tag_name,
+        asset_name: asset.name.clone(),
+        sha256: actual,
+        core_path: current_exe.to_string_lossy().to_string(),
+    })
+}
+
+fn can_self_upgrade_panel() -> bool {
+    cfg!(target_os = "linux")
+        && !Path::new("/.dockerenv").exists()
+        && Path::new("/run/systemd/system").is_dir()
+}
+
+fn panel_asset_name() -> Result<&'static str, String> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Ok("concord-server-linux-amd64.tar.gz"),
+        ("linux", "aarch64") => Ok("concord-server-linux-arm64.tar.gz"),
+        (os, arch) => Err(format!("unsupported platform for panel upgrade: {os}/{arch}")),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -428,11 +631,19 @@ fn build_http_client(proxy: &str, timeout: Duration) -> Result<reqwest::Client, 
 }
 
 async fn fetch_release(client: &reqwest::Client, tag: &str) -> Result<GhRelease, String> {
+    fetch_release_from(client, UPSTREAM_REPO, tag).await
+}
+
+async fn fetch_release_from(
+    client: &reqwest::Client,
+    repo: &str,
+    tag: &str,
+) -> Result<GhRelease, String> {
     let url = if tag == "latest" {
-        format!("https://api.github.com/repos/{UPSTREAM_REPO}/releases/latest")
+        format!("https://api.github.com/repos/{repo}/releases/latest")
     } else {
         let encoded = tag.replace('+', "%2B");
-        format!("https://api.github.com/repos/{UPSTREAM_REPO}/releases/tags/{encoded}")
+        format!("https://api.github.com/repos/{repo}/releases/tags/{encoded}")
     };
     let resp = client
         .get(&url)
@@ -489,6 +700,10 @@ pub fn find_expected_sha256(sums_text: &str, asset_name: &str) -> Option<String>
 }
 
 fn extract_concord_from_targz(bytes: &[u8], dst_bin: &Path) -> Result<(), String> {
+    extract_named_from_targz(bytes, "concord", dst_bin)
+}
+
+fn extract_named_from_targz(bytes: &[u8], target_name: &str, dst_bin: &Path) -> Result<(), String> {
     let gz = GzDecoder::new(Cursor::new(bytes));
     let mut archive = Archive::new(gz);
     for entry in archive.entries().map_err(|e| format!("read tar: {e}"))? {
@@ -498,15 +713,15 @@ fn extract_concord_from_targz(bytes: &[u8], dst_bin: &Path) -> Result<(), String
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        if fname == "concord" {
+        if fname == target_name {
             let mut out = fs::File::create(dst_bin)
                 .map_err(|e| format!("create staged binary: {e}"))?;
             std::io::copy(&mut entry, &mut out)
-                .map_err(|e| format!("extract concord binary: {e}"))?;
+                .map_err(|e| format!("extract {target_name} binary: {e}"))?;
             return Ok(());
         }
     }
-    Err("release tarball does not contain a 'concord' executable".into())
+    Err(format!("release tarball does not contain '{target_name}'"))
 }
 
 pub fn versions_match(current: &str, latest_tag: &str) -> bool {

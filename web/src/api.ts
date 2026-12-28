@@ -4,10 +4,12 @@ import type {
   ClientExport,
   CoreStatus,
   CoreUpdateInfo,
+  FirewallActionResult,
   FirewallGuide,
   Inbound,
   KernelTuningStatus,
   OverviewResponse,
+  PanelUpdateInfo,
   ServerSettings,
 } from './types';
 
@@ -77,25 +79,36 @@ export const api = {
   overview: () => req<OverviewResponse>('/api/overview'),
   listInbounds: () => req<{ inbounds: Inbound[]; publicHost: string }>('/api/inbounds'),
   createInbound: (inb: Inbound) =>
-    req<{ inbound: Inbound; reloaded: boolean; reloadError: string }>('/api/inbounds', {
+    req<{
+      inbound: Inbound;
+      reloaded: boolean;
+      reloadError: string;
+      firewall?: FirewallActionResult;
+    }>('/api/inbounds', {
       method: 'POST',
       body: JSON.stringify(inb),
     }),
   updateInbound: (id: string, inb: Inbound) =>
-    req<{ inbound: Inbound; reloaded: boolean; reloadError: string }>(
-      `/api/inbounds/${encodeURIComponent(id)}`,
-      { method: 'PUT', body: JSON.stringify(inb) }
-    ),
+    req<{
+      inbound: Inbound;
+      reloaded: boolean;
+      reloadError: string;
+      firewall?: FirewallActionResult;
+    }>(`/api/inbounds/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(inb) }),
   deleteInbound: (id: string) =>
-    req<{ ok: boolean; reloaded: boolean; reloadError: string }>(
-      `/api/inbounds/${encodeURIComponent(id)}`,
-      { method: 'DELETE' }
-    ),
+    req<{
+      ok: boolean;
+      reloaded: boolean;
+      reloadError: string;
+      firewall?: FirewallActionResult;
+    }>(`/api/inbounds/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   toggleInbound: (id: string) =>
-    req<{ inbound: Inbound; reloaded: boolean; reloadError: string }>(
-      `/api/inbounds/${encodeURIComponent(id)}/toggle`,
-      { method: 'POST' }
-    ),
+    req<{
+      inbound: Inbound;
+      reloaded: boolean;
+      reloadError: string;
+      firewall?: FirewallActionResult;
+    }>(`/api/inbounds/${encodeURIComponent(id)}/toggle`, { method: 'POST' }),
   exportInbound: (id: string) =>
     req<{ exports: ClientExport[] }>(`/api/inbounds/${encodeURIComponent(id)}/export`),
 
@@ -120,6 +133,16 @@ export const api = {
     ca: string;
     autoRenew: boolean;
   }) => req<{ cert: CertView }>('/api/certs/acme', { method: 'POST', body: JSON.stringify(payload) }),
+  linkLocalCert: (payload: {
+    domain: string;
+    sourceCertPath: string;
+    sourceKeyPath: string;
+    autoRenew: boolean;
+  }) =>
+    req<{ cert: CertView }>('/api/certs/local-sync', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   saveManualCert: (payload: { domain: string; certPem: string; keyPem: string }) =>
     req<{ cert: CertView }>('/api/certs/manual', { method: 'POST', body: JSON.stringify(payload) }),
   createSelfSigned: (domain: string) =>
@@ -172,6 +195,22 @@ export const api = {
       sha256: string;
       corePath: string;
     }>('/api/core/upgrade', { method: 'POST', body: JSON.stringify(payload) }),
+  checkPanelUpdate: (proxy = '', mirror = '') => {
+    const params = new URLSearchParams();
+    if (proxy.trim()) params.set('proxy', proxy.trim());
+    if (mirror.trim()) params.set('mirror', mirror.trim());
+    const qs = params.toString();
+    return req<PanelUpdateInfo>(`/api/panel/update-check${qs ? `?${qs}` : ''}`);
+  },
+  upgradePanel: (payload: { version?: string; proxy?: string; mirror?: string } = {}) =>
+    req<{
+      ok: boolean;
+      previousVersion: string;
+      newVersion: string;
+      assetName: string;
+      sha256: string;
+      corePath: string;
+    }>('/api/panel/upgrade', { method: 'POST', body: JSON.stringify(payload) }),
   coreConfig: () => req<{ yaml: string }>('/api/core/config'),
   coreLogs: () => req<{ lines: string[] }>('/api/core/logs'),
   connections: () =>

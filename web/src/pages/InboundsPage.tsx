@@ -15,7 +15,13 @@ import {
 import { api } from '../api';
 import { QrCode } from '../components/QrCode';
 import { useI18n } from '../i18n';
-import type { CertView, ClientExport, Inbound, ProtocolType } from '../types';
+import type {
+  CertView,
+  ClientExport,
+  FirewallActionResult,
+  Inbound,
+  ProtocolType,
+} from '../types';
 
 const PROTOCOL_BADGES: Record<ProtocolType, string> = {
   vless: 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300',
@@ -106,6 +112,7 @@ export function InboundsPage({ notify }: { notify: (msg: string, err?: boolean) 
   const [shareModal, setShareModal] = useState<{ title: string; exports: ClientExport[] } | null>(
     null
   );
+  const [fwNotice, setFwNotice] = useState<FirewallActionResult | null>(null);
   const [copiedKey, setCopiedKey] = useState('');
 
   const load = async () => {
@@ -174,10 +181,13 @@ export function InboundsPage({ notify }: { notify: (msg: string, err?: boolean) 
       const res = isNew
         ? await api.createInbound(editing)
         : await api.updateInbound(editing.id, editing);
+      if (res.firewall && (res.firewall.opened.length > 0 || res.firewall.closed.length > 0)) {
+        setFwNotice(res.firewall);
+      }
       if (res.reloadError) {
         notify(`Saved, but core reload reported: ${res.reloadError}`, true);
       } else {
-        notify(lang === 'zh' ? '入站已保存并热重载生效' : 'Inbound saved & hot-reloaded');
+        notify(lang === 'zh' ? '入站已保存并生效' : 'Inbound saved & applied');
       }
       setEditing(null);
       await load();
@@ -191,6 +201,9 @@ export function InboundsPage({ notify }: { notify: (msg: string, err?: boolean) 
   const handleToggle = async (id: string) => {
     try {
       const res = await api.toggleInbound(id);
+      if (res.firewall && (res.firewall.opened.length > 0 || res.firewall.closed.length > 0)) {
+        setFwNotice(res.firewall);
+      }
       if (res.reloadError) notify(res.reloadError, true);
       await load();
     } catch (e) {
@@ -203,7 +216,10 @@ export function InboundsPage({ notify }: { notify: (msg: string, err?: boolean) 
       return;
     }
     try {
-      await api.deleteInbound(inb.id);
+      const res = await api.deleteInbound(inb.id);
+      if (res.firewall && (res.firewall.opened.length > 0 || res.firewall.closed.length > 0)) {
+        setFwNotice(res.firewall);
+      }
       notify(lang === 'zh' ? '入站已删除' : 'Inbound deleted');
       await load();
     } catch (e) {
@@ -237,20 +253,20 @@ export function InboundsPage({ notify }: { notify: (msg: string, err?: boolean) 
           </div>
           <span className="text-xs text-[var(--text-muted)]">
             {lang === 'zh'
-              ? '自动生成 X25519 Reality 密钥 / UUID / SS-2022 密钥，保存后自动 Concord -t 校验并热重载'
-              : 'Auto-generates Reality X25519 keys / UUID / SS-2022 PSKs with concord -t validation'}
+              ? '自动生成密钥/UUID，保存后执行 concord -t 校验、热重载并同步本机防火墙端口'
+              : 'Auto-generates keys/UUID, validates with concord -t, hot-reloads, and updates host firewall rules'}
           </span>
         </div>
         <div className="flex flex-wrap gap-2">
           {(
             [
-              ['vless', 'VLESS + Reality (推荐)'],
-              ['hysteria2', 'Hysteria2 (QUIC)'],
+              ['vless', 'VLESS + Reality'],
+              ['hysteria2', 'Hysteria2'],
               ['tuic', 'TUIC v5'],
               ['anytls', 'AnyTLS'],
               ['trojan', 'Trojan'],
               ['shadowsocks', 'Shadowsocks 2022'],
-              ['vmess', 'VMess WS (Argo)'],
+              ['vmess', 'VMess WS'],
               ['naive', 'NaiveProxy'],
             ] as Array<[ProtocolType, string]>
           ).map(([proto, label]) => (
@@ -265,6 +281,45 @@ export function InboundsPage({ notify }: { notify: (msg: string, err?: boolean) 
           ))}
         </div>
       </div>
+
+      {/* Automatic Host Firewall Sync & Cloud Security Group Notice */}
+      {fwNotice && (
+        <div className="cs-card p-4 border-l-4 border-l-amber-500 flex items-start justify-between gap-3 text-xs">
+          <div className="space-y-1">
+            <div className="font-bold flex items-center gap-2">
+              <Shield className="w-4 h-4 text-amber-500" />
+              {lang === 'zh'
+                ? `本机防火墙 (${fwNotice.backend}) 已自动更新`
+                : `Host Firewall (${fwNotice.backend}) Updated`}
+            </div>
+            {fwNotice.opened.length > 0 && (
+              <div className="font-mono text-emerald-600 dark:text-emerald-400">
+                {lang === 'zh' ? '已自动放行：' : 'Opened: '}
+                {fwNotice.opened.join(', ')}
+              </div>
+            )}
+            {fwNotice.closed.length > 0 && (
+              <div className="font-mono text-rose-600 dark:text-rose-400">
+                {lang === 'zh' ? '已自动关闭：' : 'Closed: '}
+                {fwNotice.closed.join(', ')}
+              </div>
+            )}
+            {fwNotice.cloudHint && (
+              <div className="text-[var(--text-secondary)]">
+                {lang === 'zh'
+                  ? '提示：如果服务器位于甲骨文 OCI、阿里云、腾讯云、AWS 等云平台，请记得在云控制台的安全列表 / 安全组中同步放行或关闭上述端口。'
+                  : 'Note: If hosted on Oracle Cloud (OCI), AWS, Aliyun, etc., remember to allow or remove these ports in your cloud Security List / Security Group.'}
+              </div>
+            )}
+          </div>
+          <button
+            onClick={() => setFwNotice(null)}
+            className="p-1 rounded-lg hover:bg-[var(--bg-tonal)] shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Inbound List */}
       {inbounds.length === 0 ? (

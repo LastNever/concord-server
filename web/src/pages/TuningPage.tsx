@@ -76,8 +76,8 @@ export function TuningPage({ notify }: { notify: (msg: string, err?: boolean) =>
             </h2>
             <p className="text-xs text-[var(--text-muted)] mt-1">
               {lang === 'zh'
-                ? '根据主机内存自动分级配置（512MB 小内存安全上限 8 MiB），兼顾 Hysteria2 / TUIC 高吞吐与零 OOM 风险。'
-                : 'Auto-scales rmem_max/wmem_max based on VPS RAM (8 MiB cap on 512MB VPS) for fast QUIC without OOM risk.'}
+                ? '启用 TCP BBR、fq 队列及 QUIC UDP 缓冲区参数（根据本机内存自动设定上限，避免占用过多内存）。'
+                : 'Enables TCP BBR, fq qdisc, and memory-scaled QUIC UDP buffer sizes.'}
             </p>
           </div>
           <button
@@ -117,10 +117,17 @@ export function TuningPage({ notify }: { notify: (msg: string, err?: boolean) =>
       {fw && (
         <div className="cs-card p-5 space-y-4">
           <div className="flex items-center justify-between flex-wrap gap-2">
-            <h3 className="text-sm font-bold flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4 text-[var(--accent)]" />
-              {lang === 'zh' ? '最小暴露面端口审计与防火墙命令' : 'Minimal-Exposure Port Audit'}
-            </h3>
+            <div>
+              <h3 className="text-sm font-bold flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-[var(--accent)]" />
+                {lang === 'zh' ? '端口清单与防火墙规则' : 'Ports & Firewall Rules'}
+              </h3>
+              <p className="text-xs text-[var(--text-muted)] mt-1">
+                {lang === 'zh'
+                  ? '增删节点时会自动同步本机防火墙（ufw / firewalld / iptables）。若使用甲骨文 OCI、阿里云、腾讯云或 AWS，请同步在云厂商安全列表/安全组中放行对应端口。'
+                  : 'Host firewall rules (ufw / firewalld / iptables) sync automatically with inbounds. On Oracle OCI, AWS, or Aliyun, also open these ports in the cloud Security Group.'}
+              </p>
+            </div>
             {fw.portHoppingCommands.length > 0 && (
               <button
                 disabled={busy}

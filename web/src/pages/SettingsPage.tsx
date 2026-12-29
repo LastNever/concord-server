@@ -439,15 +439,30 @@ export function SettingsPage({ notify }: { notify: (msg: string, err?: boolean) 
                   {lang === 'zh' ? '检查' : 'Check'}
                 </button>
                 <button
-                  disabled={upgradingCore || checkingCore}
+                  disabled={upgradingCore || checkingCore || !coreUpdate?.updateAvailable}
+                  title={
+                    !coreUpdate
+                      ? lang === 'zh'
+                        ? '请先点击「检查」查看是否有新版本'
+                        : 'Click Check first'
+                      : !coreUpdate.updateAvailable
+                      ? lang === 'zh'
+                        ? '当前已是最新版本'
+                        : 'Already up to date'
+                      : undefined
+                  }
                   onClick={handleUpgradeCore}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg font-semibold bg-emerald-600 hover:bg-emerald-500 text-white"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white"
                 >
                   <ArrowUpCircle className="w-3 h-3" />
                   {upgradingCore
                     ? '...'
                     : coreUpdate?.updateAvailable
                     ? `${lang === 'zh' ? '升级' : 'Upgrade'} ${coreUpdate.latestVersion}`
+                    : coreUpdate
+                    ? lang === 'zh'
+                      ? '已是最新'
+                      : 'Up to Date'
                     : lang === 'zh'
                     ? '更新核心'
                     : 'Update Core'}
@@ -498,16 +513,36 @@ export function SettingsPage({ notify }: { notify: (msg: string, err?: boolean) 
                   disabled={
                     upgradingPanel ||
                     checkingPanel ||
-                    (panelUpdate !== null && !panelUpdate.canSelfUpgrade)
+                    !panelUpdate?.updateAvailable ||
+                    !panelUpdate.canSelfUpgrade
+                  }
+                  title={
+                    !panelUpdate
+                      ? lang === 'zh'
+                        ? '请先点击「检查」查看是否有新版本'
+                        : 'Click Check first'
+                      : !panelUpdate.updateAvailable
+                      ? lang === 'zh'
+                        ? '当前已是最新版本'
+                        : 'Already up to date'
+                      : !panelUpdate.canSelfUpgrade
+                      ? lang === 'zh'
+                        ? 'Docker 环境请拉取新镜像更新'
+                        : 'Pull latest Docker image to upgrade'
+                      : undefined
                   }
                   onClick={handleUpgradePanel}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg font-semibold bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg font-semibold bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 disabled:cursor-not-allowed text-white"
                 >
                   <ArrowUpCircle className="w-3 h-3" />
                   {upgradingPanel
                     ? '...'
                     : panelUpdate?.updateAvailable
                     ? `${lang === 'zh' ? '升级' : 'Upgrade'} ${panelUpdate.latestVersion}`
+                    : panelUpdate
+                    ? lang === 'zh'
+                      ? '已是最新'
+                      : 'Up to Date'
                     : lang === 'zh'
                     ? '更新面板'
                     : 'Update Panel'}

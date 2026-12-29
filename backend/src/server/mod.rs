@@ -593,7 +593,8 @@ async fn export_inbound(
     } else {
         snap.settings.public_host.clone()
     };
-    let exports = export_inbound_clients(inb, &host);
+    let hostname = crate::sysinfo::detect_hostname();
+    let exports = export_inbound_clients(inb, &host, &hostname);
     Json(serde_json::json!({ "exports": exports })).into_response()
 }
 
@@ -697,20 +698,35 @@ async fn apply_cert(
     };
 
     let mut panel_switched = false;
+    let mut panel_switch_error = String::new();
     if want_panel {
         if let Some(tls) = &state.panel_tls_config {
             let dir = state.cfg.certs_dir.join(&cert_key);
             let (cp, kp) = (dir.join("fullchain.pem"), dir.join("privkey.pem"));
-            if tls.reload_from_pem_file(&cp, &kp).await.is_ok() {
-                *state.panel_tls_paths.lock().unwrap() = Some((cp, kp));
-                panel_switched = true;
+            match tls.reload_from_pem_file(&cp, &kp).await {
+                Ok(()) => {
+                    *state.panel_tls_paths.lock().unwrap() = Some((cp, kp));
+                    panel_switched = true;
+                }
+                Err(e) => {
+                    panel_switch_error = e.to_string();
+                }
             }
         }
     }
+    let live_paths = state.panel_tls_paths.lock().unwrap().clone();
+    let panel_effective_mode = live_panel_tls_mode(
+        &state.cfg,
+        &state.panel_tls_effective_mode,
+        state.panel_tls_config.is_some(),
+        live_paths.as_ref(),
+    );
     let (check, reload_res) = state.core.apply_and_reload().await;
     Json(serde_json::json!({
         "ok": true,
         "panelSwitched": panel_switched,
+        "panelSwitchError": panel_switch_error,
+        "panelEffectiveMode": panel_effective_mode,
         "appliedCertDomain": settings.applied_cert_domain,
         "appliedDomain": settings.applied_domain,
         "updatedInbounds": updated_inbounds,
@@ -836,6 +852,72 @@ struct PanelTlsReq {
     domain: String,
 }
 
+pub fn detect_public_ipv4() -> Option<String> {
+    if let Ok(v) = std::env::var("CONCORD_PUBLIC_IP") {
+        if !v.trim().is_empty() {
+            return Some(v.trim().to_string());
+        }
+    }
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    sock.local_addr().ok().map(|a| a.ip().to_string())
+}
+
+pub fn ensure_panel_self_signed_cert(
+    cfg: &AppConfig,
+    domain: &str,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let dir = cfg.state_dir.join("panel-tls");
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    if !cert_path.is_file() || !key_path.is_file() {
+        let domain = if domain.trim().is_empty() {
+            "localhost".to_string()
+        } else {
+            domain.trim().to_string()
+        };
+        let mut extra_sans = vec!["localhost".to_string()];
+        if let Some(ip) = detect_public_ipv4() {
+            extra_sans.push(ip);
+        }
+        let (cert_pem, key_pem) =
+            crate::crypto::generate_self_signed_cert_with_sans(&domain, &extra_sans)?;
+        std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::write(&cert_path, cert_pem))
+            .and_then(|_| std::fs::write(&key_path, key_pem))
+            .map_err(|e| format!("persist panel TLS cert: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    Ok((cert_path, key_path))
+}
+
+fn live_panel_tls_mode(
+    cfg: &AppConfig,
+    startup_mode: &str,
+    tls_active: bool,
+    paths: Option<&(std::path::PathBuf, std::path::PathBuf)>,
+) -> String {
+    if !tls_active || startup_mode == "off" {
+        return "off".to_string();
+    }
+    if let Some((cp, _)) = paths {
+        if cp.starts_with(cfg.state_dir.join("panel-tls")) {
+            return "self-signed".to_string();
+        }
+        if cp.starts_with(&cfg.certs_dir) {
+            return "cert".to_string();
+        }
+        if cfg.panel_tls_cert.as_ref().is_some_and(|p| p == cp) {
+            return "file".to_string();
+        }
+    }
+    startup_mode.to_string()
+}
+
 async fn get_panel_tls(State(state): State<AppState>) -> impl IntoResponse {
     let snap = state.store.snapshot();
     let paths = state.panel_tls_paths.lock().unwrap().clone();
@@ -844,13 +926,22 @@ async fn get_panel_tls(State(state): State<AppState>) -> impl IntoResponse {
             .ok()
             .and_then(|b| crate::crypto::inspect_cert_pem(&b).ok())
     });
+    let effective_mode = live_panel_tls_mode(
+        &state.cfg,
+        &state.panel_tls_effective_mode,
+        state.panel_tls_config.is_some(),
+        paths.as_ref(),
+    );
     Json(serde_json::json!({
-        "effectiveMode": state.panel_tls_effective_mode,
+        "effectiveMode": effective_mode,
         "settingMode": snap.settings.panel_tls_mode,
         "settingDomain": snap.settings.panel_tls_domain,
         "envExplicit": state.cfg.panel_tls_env_explicit,
         "appliedCertDomain": snap.settings.applied_cert_domain,
         "appliedDomain": snap.settings.applied_domain,
+        "basePath": state.cfg.base_path,
+        "webPort": state.cfg.web_port,
+        "detectedIpv4": detect_public_ipv4().unwrap_or_default(),
         "cert": cert_info,
     }))
 }
@@ -874,34 +965,78 @@ async fn update_panel_tls(
     } else {
         String::new()
     };
-    if let Err(e) = state.store.update(|d| {
+    let applied_cert_domain = match state.store.update(|d| {
         d.settings.panel_tls_mode = mode.clone();
         d.settings.panel_tls_domain = resolved_cert_key.clone();
-        Ok(())
+        Ok(d.settings.applied_cert_domain.clone())
     }) {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, &e);
-    }
-    // Hot-switch when already serving HTTPS and target is a cert we can load.
+        Ok(v) => v,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
+    // Hot-switch whenever both source and target are HTTPS so switching
+    // between formal certs, auto, and self-signed takes effect immediately.
     let mut switched = false;
     let mut needs_restart = false;
-    if mode == "cert" {
-        if let Some(tls) = &state.panel_tls_config {
-            let dir = state.cfg.certs_dir.join(&resolved_cert_key);
-            let (cp, kp) = (dir.join("fullchain.pem"), dir.join("privkey.pem"));
-            if tls.reload_from_pem_file(&cp, &kp).await.is_ok() {
-                *state.panel_tls_paths.lock().unwrap() = Some((cp, kp));
-                switched = true;
-            } else {
-                needs_restart = true;
-            }
-        } else {
+    if mode == "off" {
+        if state.panel_tls_config.is_some() {
             needs_restart = true;
         }
-    } else if mode != state.panel_tls_effective_mode {
+    } else if let Some(tls) = &state.panel_tls_config {
+        let target_paths = match mode.as_str() {
+            "cert" => {
+                let dir = state.cfg.certs_dir.join(&resolved_cert_key);
+                Ok((dir.join("fullchain.pem"), dir.join("privkey.pem")))
+            }
+            "self-signed" => {
+                ensure_panel_self_signed_cert(&state.cfg, &state.cfg.panel_tls_domain)
+            }
+            _ => {
+                // "" = auto: use applied cert if files exist, otherwise self-signed
+                if !applied_cert_domain.is_empty() {
+                    let dir = state.cfg.certs_dir.join(&applied_cert_domain);
+                    let (cp, kp) = (dir.join("fullchain.pem"), dir.join("privkey.pem"));
+                    if cp.is_file() && kp.is_file() {
+                        Ok((cp, kp))
+                    } else {
+                        ensure_panel_self_signed_cert(&state.cfg, &state.cfg.panel_tls_domain)
+                    }
+                } else {
+                    ensure_panel_self_signed_cert(&state.cfg, &state.cfg.panel_tls_domain)
+                }
+            }
+        };
+        match target_paths {
+            Ok((cp, kp)) => match tls.reload_from_pem_file(&cp, &kp).await {
+                Ok(()) => {
+                    *state.panel_tls_paths.lock().unwrap() = Some((cp, kp));
+                    switched = true;
+                }
+                Err(e) => {
+                    return err_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("failed to reload panel TLS cert: {e}"),
+                    );
+                }
+            },
+            Err(e) => {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, &e);
+            }
+        }
+    } else {
         needs_restart = true;
     }
+    let live_paths = state.panel_tls_paths.lock().unwrap().clone();
+    let effective_mode = live_panel_tls_mode(
+        &state.cfg,
+        &state.panel_tls_effective_mode,
+        state.panel_tls_config.is_some(),
+        live_paths.as_ref(),
+    );
     Json(serde_json::json!({
-        "ok": true, "mode": mode, "switched": switched,
+        "ok": true,
+        "mode": mode,
+        "effectiveMode": effective_mode,
+        "switched": switched,
         "needsRestart": needs_restart,
         "envExplicit": state.cfg.panel_tls_env_explicit,
     }))
@@ -1137,8 +1272,9 @@ async fn serve_subscription(
         snap.traffic.upload_bytes, snap.traffic.download_bytes
     );
 
+    let hostname = crate::sysinfo::detect_hostname();
     if format == "uri" || format == "base64" {
-        let body = build_base64_uri_subscription(&snap, &fallback_host);
+        let body = build_base64_uri_subscription(&snap, &fallback_host, &hostname);
         return (
             StatusCode::OK,
             [
@@ -1153,7 +1289,7 @@ async fn serve_subscription(
             .into_response();
     }
 
-    let yaml = build_clash_subscription(&snap, &fallback_host);
+    let yaml = build_clash_subscription(&snap, &fallback_host, &hostname);
     let fname = snap
         .settings
         .server_name
@@ -1342,4 +1478,48 @@ fn extract_request_host(headers: &HeaderMap) -> String {
 
 fn err_json(status: StatusCode, msg: &str) -> Response {
     (status, Json(serde_json::json!({ "error": msg }))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_live_panel_tls_mode_tracks_hot_switched_paths() {
+        let mut cfg = AppConfig::load_from_env("test");
+        cfg.state_dir = std::path::PathBuf::from("/tmp/concord-test/state");
+        cfg.certs_dir = std::path::PathBuf::from("/tmp/concord-test/certs");
+        cfg.panel_tls_cert = Some(std::path::PathBuf::from("/etc/ssl/custom/fullchain.pem"));
+
+        let self_pair = (
+            cfg.state_dir.join("panel-tls/cert.pem"),
+            cfg.state_dir.join("panel-tls/key.pem"),
+        );
+        let cert_pair = (
+            cfg.certs_dir.join("023119.xyz/fullchain.pem"),
+            cfg.certs_dir.join("023119.xyz/privkey.pem"),
+        );
+        let file_pair = (
+            std::path::PathBuf::from("/etc/ssl/custom/fullchain.pem"),
+            std::path::PathBuf::from("/etc/ssl/custom/privkey.pem"),
+        );
+
+        assert_eq!(
+            live_panel_tls_mode(&cfg, "self-signed", true, Some(&cert_pair)),
+            "cert"
+        );
+        assert_eq!(
+            live_panel_tls_mode(&cfg, "cert", true, Some(&self_pair)),
+            "self-signed"
+        );
+        assert_eq!(
+            live_panel_tls_mode(&cfg, "self-signed", true, Some(&file_pair)),
+            "file"
+        );
+        assert_eq!(live_panel_tls_mode(&cfg, "off", false, None), "off");
+        assert_eq!(
+            live_panel_tls_mode(&cfg, "self-signed", false, Some(&cert_pair)),
+            "off"
+        );
+    }
 }

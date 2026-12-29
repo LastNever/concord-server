@@ -426,23 +426,49 @@ fn effective_client_host<'a>(inb: &'a Inbound, default_host: &'a str) -> &'a str
     }
 }
 
+/// Prepend a server hostname prefix to a node label without duplicating it.
+pub fn prefix_node_label(prefix: &str, base: &str) -> String {
+    let p = prefix.trim();
+    let b = base.trim();
+    if p.is_empty() {
+        return b.to_string();
+    }
+    if b.is_empty() {
+        return p.to_string();
+    }
+    if b == p
+        || b.starts_with(&format!("{p}-"))
+        || b.starts_with(&format!("{p}_"))
+        || b.starts_with(&format!("{p} "))
+        || b.starts_with(&format!("{p}·"))
+    {
+        return b.to_string();
+    }
+    format!("{p}-{b}")
+}
+
 /// Export share URI + Clash/Concord proxy YAML entries for an inbound.
-pub fn export_inbound_clients(inb: &Inbound, default_host: &str) -> Vec<ClientExport> {
+pub fn export_inbound_clients(
+    inb: &Inbound,
+    default_host: &str,
+    node_prefix: &str,
+) -> Vec<ClientExport> {
     let host = effective_client_host(inb, default_host);
 
     let primary_port = first_port(&inb.port);
-    let label_base = if inb.remark.trim().is_empty() {
+    let raw_label = if inb.remark.trim().is_empty() {
         inb.name.trim()
     } else {
         inb.remark.trim()
     };
+    let label_base = prefix_node_label(node_prefix, raw_label);
 
     if inb.protocol == ProtocolType::Shadowsocks {
-        let uri = build_ss_uri(inb, host, primary_port, label_base);
-        let clash = build_clash_proxy_entry(inb, None, host, primary_port, label_base);
+        let uri = build_ss_uri(inb, host, primary_port, &label_base);
+        let clash = build_clash_proxy_entry(inb, None, host, primary_port, &label_base);
         return vec![ClientExport {
             inbound_id: inb.id.clone(),
-            name: label_base.to_string(),
+            name: label_base,
             protocol: inb.protocol.as_str().to_string(),
             username: "default".to_string(),
             uri,
@@ -457,7 +483,7 @@ pub fn export_inbound_clients(inb: &Inbound, default_host: &str) -> Vec<ClientEx
         } else if idx > 0 {
             format!("{label_base}-{}", idx + 1)
         } else {
-            label_base.to_string()
+            label_base.clone()
         };
         let uri = build_user_uri(inb, u, host, primary_port, &node_name);
         let clash = build_clash_proxy_entry(inb, Some(u), host, primary_port, &node_name);
@@ -478,7 +504,11 @@ pub fn export_inbound_clients(inb: &Inbound, default_host: &str) -> Vec<ClientEx
 }
 
 /// Generate a complete, ready-to-import Concord / FlClash / Mihomo YAML subscription.
-pub fn build_clash_subscription(data: &StoreData, fallback_host: &str) -> String {
+pub fn build_clash_subscription(
+    data: &StoreData,
+    fallback_host: &str,
+    node_prefix: &str,
+) -> String {
     let default_host = if data.settings.public_host.trim().is_empty() {
         fallback_host
     } else {
@@ -494,19 +524,20 @@ pub fn build_clash_subscription(data: &StoreData, fallback_host: &str) -> String
         }
         let host = effective_client_host(inb, default_host);
         let port = first_port(&inb.port);
-        let label = if inb.remark.trim().is_empty() {
+        let raw_label = if inb.remark.trim().is_empty() {
             inb.name.trim()
         } else {
             inb.remark.trim()
         };
+        let label = prefix_node_label(node_prefix, raw_label);
 
         if inb.protocol == ProtocolType::Shadowsocks {
-            let entry = build_clash_proxy_entry(inb, None, host, port, label);
-            proxy_names.push(y_str(label));
+            let entry = build_clash_proxy_entry(inb, None, host, port, &label);
+            proxy_names.push(y_str(&label));
             proxies.push(entry);
         } else if let Some(u) = inb.users.first() {
-            let entry = build_clash_proxy_entry(inb, Some(u), host, port, label);
-            proxy_names.push(y_str(label));
+            let entry = build_clash_proxy_entry(inb, Some(u), host, port, &label);
+            proxy_names.push(y_str(&label));
             proxies.push(entry);
         }
     }
@@ -561,7 +592,11 @@ pub fn build_clash_subscription(data: &StoreData, fallback_host: &str) -> String
     serde_yaml::to_string(&Value::Mapping(root)).unwrap_or_default()
 }
 
-pub fn build_base64_uri_subscription(data: &StoreData, fallback_host: &str) -> String {
+pub fn build_base64_uri_subscription(
+    data: &StoreData,
+    fallback_host: &str,
+    node_prefix: &str,
+) -> String {
     let default_host = if data.settings.public_host.trim().is_empty() {
         fallback_host
     } else {
@@ -572,7 +607,10 @@ pub fn build_base64_uri_subscription(data: &StoreData, fallback_host: &str) -> S
         if !inb.enabled {
             continue;
         }
-        if let Some(first) = export_inbound_clients(inb, default_host).into_iter().next() {
+        if let Some(first) = export_inbound_clients(inb, default_host, node_prefix)
+            .into_iter()
+            .next()
+        {
             if !first.uri.is_empty() {
                 lines.push(first.uri);
             }
@@ -1141,10 +1179,31 @@ mod tests {
         assert!(yaml.contains("IP-CIDR,127.0.0.0/8,REJECT,no-resolve"));
         assert!(yaml.contains("MATCH,DIRECT"));
 
-        let exports = export_inbound_clients(&inb, "node.example.com");
+        let exports = export_inbound_clients(&inb, "node.example.com", "");
         assert_eq!(exports.len(), 1);
         assert!(exports[0].uri.starts_with(&format!("vless://{uid}@node.example.com:443?")));
         assert!(exports[0].uri.contains("security=reality"));
         assert!(exports[0].clash_yaml.contains("reality-opts:"));
+
+        // Hostname prefix applied consistently to single export, Clash YAML, and URI subscription
+        let prefixed = export_inbound_clients(&inb, "node.example.com", "oracle-osaka");
+        assert_eq!(prefixed[0].name, "oracle-osaka-US-GIA-Reality");
+        assert!(prefixed[0].uri.ends_with("#oracle-osaka-US-GIA-Reality"));
+        assert!(prefixed[0].clash_yaml.contains("name: oracle-osaka-US-GIA-Reality"));
+
+        let clash_sub = build_clash_subscription(&data, "node.example.com", "oracle-osaka");
+        assert!(clash_sub.contains("name: oracle-osaka-US-GIA-Reality"));
+        assert!(clash_sub.contains("- oracle-osaka-US-GIA-Reality"));
+
+        let uri_sub = build_base64_uri_subscription(&data, "node.example.com", "oracle-osaka");
+        let decoded = String::from_utf8(STANDARD.decode(uri_sub).unwrap()).unwrap();
+        assert!(decoded.ends_with("#oracle-osaka-US-GIA-Reality"));
+
+        // Avoid duplicate prefixing when label already begins with hostname
+        assert_eq!(
+            prefix_node_label("oracle-osaka", "oracle-osaka-US-GIA-Reality"),
+            "oracle-osaka-US-GIA-Reality"
+        );
+        assert_eq!(prefix_node_label("", "US-GIA-Reality"), "US-GIA-Reality");
     }
 }

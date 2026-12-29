@@ -3,6 +3,8 @@ import {
   Award,
   Check,
   CheckCircle2,
+  Copy,
+  ExternalLink,
   FolderSync,
   Globe,
   Lock,
@@ -12,8 +14,9 @@ import {
   Sparkles,
   Trash2,
   Unlock,
+  X,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, buildPanelUrl } from '../api';
 import { useI18n } from '../i18n';
 import type { CertView } from '../types';
 
@@ -24,9 +27,12 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
   const [acmeAvailable, setAcmeAvailable] = useState(false);
   const [appliedCertDomain, setAppliedCertDomain] = useState('');
   const [appliedDomain, setAppliedDomain] = useState('');
-  const [selectedId, setSelectedId] = useState('');
+  const [panelTlsMode, setPanelTlsMode] = useState('');
+  const [applyModalCert, setApplyModalCert] = useState<CertView | null>(null);
   const [wildcardPrefix, setWildcardPrefix] = useState('');
   const [applyToPanel, setApplyToPanel] = useState(true);
+  const [justAppliedUrl, setJustAppliedUrl] = useState('');
+  const [copiedUrl, setCopiedUrl] = useState(false);
 
   // Add-certificate form states
   const [mode, setMode] = useState<
@@ -43,20 +49,18 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
   const [keyPem, setKeyPem] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const load = async (selectAfter?: string) => {
+  const load = async () => {
     try {
       const res = await api.listCerts();
       setCerts(res.certs);
       setAcmeAvailable(res.acmeAvailable);
       setAppliedCertDomain(res.appliedCertDomain || '');
       setAppliedDomain(res.appliedDomain || '');
-
-      const certKey = (c: CertView) => c.id || c.domain;
-      const desired = selectAfter || selectedId || res.appliedCertDomain || (res.certs[0] ? certKey(res.certs[0]) : '');
-      if (desired && res.certs.some((c) => certKey(c) === desired)) {
-        setSelectedId(desired);
-      } else {
-        setSelectedId(res.certs[0] ? certKey(res.certs[0]) : '');
+      try {
+        const tls = await api.panelTls();
+        setPanelTlsMode(tls.effectiveMode || '');
+      } catch {
+        // older backend
       }
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Failed to list certs', true);
@@ -68,30 +72,46 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
   }, []);
 
   const certKey = (c: CertView) => c.id || c.domain;
-  const selectedCert = certs.find((c) => certKey(c) === selectedId) ?? null;
-  const selectedIsWildcard = Boolean(selectedCert?.info?.isWildcard && selectedCert.info.wildcardBase);
-  const selectedPreviewDomain = selectedCert
-    ? selectedIsWildcard
-      ? wildcardPrefix.trim()
-        ? `${wildcardPrefix.trim().toLowerCase()}.${selectedCert.info!.wildcardBase}`
-        : `<prefix>.${selectedCert.info!.wildcardBase}`
-      : selectedCert.info?.sans?.find((s) => s && !s.startsWith('*.')) || selectedCert.domain.replace(/^\*\./, '')
-    : '';
+  const schemeForPanel = panelTlsMode === 'off' ? 'http:' : 'https:';
+  const safePanelHost = (domainValue: string) =>
+    domainValue && !domainValue.endsWith('.local') && !domainValue.startsWith('*.')
+      ? domainValue
+      : window.location.hostname;
+  const activePanelUrl = appliedDomain ? buildPanelUrl(safePanelHost(appliedDomain), schemeForPanel) : '';
 
-  const handleSelectCert = (c: CertView) => {
+  const copyPanelUrl = (url: string) => {
+    navigator.clipboard.writeText(url);
+    setCopiedUrl(true);
+    setTimeout(() => setCopiedUrl(false), 1500);
+  };
+
+  const modalIsWildcard = Boolean(applyModalCert?.info?.isWildcard && applyModalCert.info.wildcardBase);
+  const modalPreviewDomain = applyModalCert
+    ? modalIsWildcard
+      ? wildcardPrefix.trim()
+        ? `${wildcardPrefix.trim().toLowerCase()}.${applyModalCert.info!.wildcardBase}`
+        : `<prefix>.${applyModalCert.info!.wildcardBase}`
+      : applyModalCert.info?.sans?.find((s) => s && !s.startsWith('*.')) ||
+        applyModalCert.domain.replace(/^\*\./, '')
+    : '';
+  const modalPreviewUrl =
+    applyModalCert && !modalPreviewDomain.startsWith('<')
+      ? buildPanelUrl(safePanelHost(modalPreviewDomain), schemeForPanel)
+      : '';
+
+  const openApplyCert = (c: CertView) => {
     const id = certKey(c);
-    setSelectedId(id);
-    // If selecting the currently applied wildcard cert, prefill its current prefix
-    if (
-      id === appliedCertDomain &&
-      c.info?.isWildcard &&
-      c.info.wildcardBase &&
-      appliedDomain.endsWith(`.${c.info.wildcardBase}`)
-    ) {
-      setWildcardPrefix(appliedDomain.slice(0, -(c.info.wildcardBase.length + 1)));
-    } else {
-      setWildcardPrefix('');
+    if (c.info?.isWildcard && c.info.wildcardBase) {
+      if (id === appliedCertDomain && appliedDomain.endsWith(`.${c.info.wildcardBase}`)) {
+        setWildcardPrefix(appliedDomain.slice(0, -(c.info.wildcardBase.length + 1)));
+      } else {
+        setWildcardPrefix('');
+      }
+      setApplyToPanel(true);
+      setApplyModalCert(c);
+      return;
     }
+    void executeApply(c, '', true);
   };
 
   const handleCreate = async () => {
@@ -102,20 +122,16 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
     }
     setBusy(true);
     try {
-      let createdId = cleanDomain;
       if (mode === 'self-signed') {
-        const res = await api.createSelfSigned(cleanDomain);
-        createdId = res.cert.id || res.cert.domain;
+        await api.createSelfSigned(cleanDomain);
       } else if (mode === 'local-sync') {
-        const res = await api.linkLocalCert({
+        await api.linkLocalCert({
           domain: cleanDomain,
           sourceCertPath: sourceCertPath.trim(),
           sourceKeyPath: sourceKeyPath.trim(),
         });
-        createdId = res.cert.id || res.cert.domain;
       } else if (mode === 'manual') {
-        const res = await api.saveManualCert({ domain: cleanDomain, certPem, keyPem });
-        createdId = res.cert.id || res.cert.domain;
+        await api.saveManualCert({ domain: cleanDomain, certPem, keyPem });
       } else {
         const dnsEnv: Record<string, string> = {};
         if (mode === 'acme-dns') {
@@ -126,7 +142,7 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
             }
           }
         }
-        const res = await api.issueAcme({
+        await api.issueAcme({
           domain: cleanDomain,
           mode: mode === 'acme-ip' ? 'acme-http' : mode,
           email: email.trim(),
@@ -135,12 +151,11 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
           ca: mode === 'acme-ip' ? 'letsencrypt' : ca,
           autoRenew: true,
         });
-        createdId = res.cert.id || res.cert.domain;
       }
       notify(
         lang === 'zh'
-          ? '证书已添加并写入 Concord 目录（不会覆盖已有证书），可在「已有证书」中一键应用'
-          : 'Certificate added without overwriting existing ones; apply it from Existing Certificates'
+          ? '证书已添加并写入 Concord 目录（不会覆盖已有证书），可在卡片上点击「应用证书」'
+          : 'Certificate added without overwriting existing ones; click Apply on its card'
       );
       setDomain('');
       setSourceCertPath('');
@@ -148,7 +163,7 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
       setCertPem('');
       setKeyPem('');
       setSubTab('existing');
-      await load(createdId);
+      await load();
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Certificate operation failed', true);
     } finally {
@@ -156,9 +171,41 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
     }
   };
 
-  const handleApply = async () => {
-    if (!selectedCert) return;
-    if (selectedIsWildcard && !wildcardPrefix.trim()) {
+  const executeApply = async (cert: CertView, prefix: string, panel: boolean) => {
+    setBusy(true);
+    try {
+      const id = certKey(cert);
+      const res = await api.applyCert(id, prefix, panel);
+      const nextScheme = res.panelEffectiveMode === 'off' ? 'http:' : 'https:';
+      const url = buildPanelUrl(safePanelHost(res.appliedDomain), nextScheme);
+      setJustAppliedUrl(url);
+      setApplyModalCert(null);
+      if (res.panelSwitchError) {
+        notify(
+          lang === 'zh'
+            ? `已应用域名 ${res.appliedDomain}（节点已更新，但面板 HTTPS 热切换失败：${res.panelSwitchError}）`
+            : `Applied ${res.appliedDomain}, but panel TLS hot-switch failed: ${res.panelSwitchError}`,
+          true
+        );
+      } else {
+        notify(
+          lang === 'zh'
+            ? `已应用域名 ${res.appliedDomain}（更新 ${res.updatedInbounds} 个节点）· 面板地址：${url}`
+            : `Applied ${res.appliedDomain} (${res.updatedInbounds} inbounds) · Panel URL: ${url}`
+        );
+      }
+      await load();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Apply failed', true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmModalApply = async () => {
+    if (!applyModalCert) return;
+    if (modalIsWildcard && !wildcardPrefix.trim()) {
       notify(
         lang === 'zh'
           ? '泛域名证书必须输入子域名前缀（例如 jp、node）'
@@ -167,21 +214,11 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
       );
       return;
     }
-    setBusy(true);
-    try {
-      const id = certKey(selectedCert);
-      const res = await api.applyCert(id, selectedIsWildcard ? wildcardPrefix.trim() : '', applyToPanel);
-      notify(
-        lang === 'zh'
-          ? `已一键应用域名 ${res.appliedDomain}（同步更新 ${res.updatedInbounds} 个节点，全站域名已锁定）`
-          : `Applied ${res.appliedDomain} across panel, subscriptions, and ${res.updatedInbounds} inbounds`
-      );
-      await load(id);
-    } catch (e) {
-      notify(e instanceof Error ? e.message : 'Apply failed', true);
-    } finally {
-      setBusy(false);
-    }
+    await executeApply(
+      applyModalCert,
+      modalIsWildcard ? wildcardPrefix.trim() : '',
+      applyToPanel
+    );
   };
 
   const handleUnapply = async () => {
@@ -307,28 +344,72 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
         <div className="space-y-5">
           {/* Active Applied Cert Banner */}
           {appliedDomain && (
-            <div className="cs-card p-4 border-l-4 border-l-emerald-500 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-              <div className="space-y-1">
-                <div className="font-bold flex items-center gap-2 text-emerald-700 dark:text-emerald-400">
-                  <Lock className="w-4 h-4" />
-                  {lang === 'zh'
-                    ? `全站已绑定证书域名：${appliedDomain}`
-                    : `Global Applied Domain: ${appliedDomain}`}
+            <div
+              className={`cs-card p-4 border-l-4 border-l-emerald-500 space-y-3 text-xs ${
+                justAppliedUrl ? 'ring-2 ring-emerald-500/35' : ''
+              }`}
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="font-bold flex items-center gap-2 text-emerald-700 dark:text-emerald-400">
+                    <Lock className="w-4 h-4" />
+                    {lang === 'zh'
+                      ? `已应用证书域名：${appliedDomain}`
+                      : `Active Applied Domain: ${appliedDomain}`}
+                  </div>
+                  <p className="text-[var(--text-secondary)]">
+                    {lang === 'zh'
+                      ? `来源证书 ${appliedCertDomain}。面板 HTTPS、订阅链接与所有 TLS 节点已同步并锁定。`
+                      : `Using cert ${appliedCertDomain}. Panel HTTPS, subscriptions, and TLS inbounds are synced and locked.`}
+                  </p>
                 </div>
-                <p className="text-[var(--text-secondary)]">
-                  {lang === 'zh'
-                    ? `来源证书 ${appliedCertDomain}。面板对外域名、订阅链接及需要证书的节点已自动填入该域名并锁定，避免各处手动修改导致不一致。`
-                    : `Using cert ${appliedCertDomain}. Public host, subscriptions, and TLS inbounds are locked to this domain.`}
-                </p>
+                <button
+                  disabled={busy}
+                  onClick={async () => {
+                    setJustAppliedUrl('');
+                    await handleUnapply();
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-semibold bg-[var(--bg-tonal)] hover:bg-[var(--bg-tonal-hover)] shrink-0"
+                >
+                  <Unlock className="w-3.5 h-3.5" />
+                  {lang === 'zh' ? '解除应用' : 'Unapply'}
+                </button>
               </div>
-              <button
-                disabled={busy}
-                onClick={handleUnapply}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-semibold bg-[var(--bg-tonal)] hover:bg-[var(--bg-tonal-hover)] shrink-0"
-              >
-                <Unlock className="w-3.5 h-3.5" />
-                {lang === 'zh' ? '解除应用' : 'Unapply'}
-              </button>
+              {activePanelUrl && (
+                <div className="cs-tonal px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-[var(--text-muted)] shrink-0 font-medium">
+                      {lang === 'zh' ? '面板地址' : 'Panel URL'}:
+                    </span>
+                    <a
+                      href={activePanelUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="font-mono font-semibold text-[var(--accent-text)] hover:underline truncate"
+                    >
+                      {activePanelUrl}
+                    </a>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      onClick={() => copyPanelUrl(activePanelUrl)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-semibold"
+                    >
+                      {copiedUrl ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                      {copiedUrl ? t('copied') : t('copy')}
+                    </button>
+                    <a
+                      href={activePanelUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      {lang === 'zh' ? '打开' : 'Open'}
+                    </a>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -352,223 +433,236 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
               </button>
             </div>
           ) : (
-            <>
-              {/* Selectable Cert Grid */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {certs.map((c) => {
-                  const id = certKey(c);
-                  const days = c.info?.daysRemaining ?? 0;
-                  const totalDays =
-                    c.info?.notBefore && c.info?.notAfter
-                      ? (Date.parse(c.info.notAfter) - Date.parse(c.info.notBefore)) / 86400000
-                      : 90;
-                  const isShortLived = totalDays > 0 && totalDays <= 14;
-                  const healthy =
-                    c.exists && c.info && !c.info.expired && (isShortLived ? days >= 2 : days > 14);
-                  const warnSoon = isShortLived ? days < 2 : days <= 30;
-                  const isSelected = id === selectedId;
-                  const isApplied = id === appliedCertDomain && Boolean(appliedDomain);
-                  const isLocal = c.provider === 'local-sync';
-                  const isWildcard = Boolean(c.info?.isWildcard);
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {certs.map((c) => {
+                const id = certKey(c);
+                const days = c.info?.daysRemaining ?? 0;
+                const totalDays =
+                  c.info?.notBefore && c.info?.notAfter
+                    ? (Date.parse(c.info.notAfter) - Date.parse(c.info.notBefore)) / 86400000
+                    : 90;
+                const isShortLived = totalDays > 0 && totalDays <= 14;
+                const healthy =
+                  c.exists && c.info && !c.info.expired && (isShortLived ? days >= 2 : days > 14);
+                const warnSoon = isShortLived ? days < 2 : days <= 30;
+                const isApplied = id === appliedCertDomain && Boolean(appliedDomain);
+                const isLocal = c.provider === 'local-sync';
+                const isWildcard = Boolean(c.info?.isWildcard);
 
-                  return (
-                    <div
-                      key={id}
-                      onClick={() => handleSelectCert(c)}
-                      className={`cs-card p-5 space-y-3 cursor-pointer transition border-2 ${
-                        isSelected
-                          ? 'border-[var(--accent)]'
-                          : 'border-transparent hover:border-[var(--border-subtle)]'
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            {healthy ? (
-                              <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
-                            ) : (
-                              <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0" />
-                            )}
-                            <span className="font-bold font-mono truncate">{c.domain}</span>
-                            {id !== c.domain && (
-                              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-[var(--bg-tonal)] text-[var(--text-secondary)]">
-                                #{id}
-                              </span>
-                            )}
-                            {isWildcard && (
-                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">
-                                *.{c.info?.wildcardBase}
-                              </span>
-                            )}
-                            {isApplied && (
-                              <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
-                                <Check className="w-3 h-3" />
-                                {lang === 'zh' ? '已应用' : 'Applied'}
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-xs text-[var(--text-muted)] mt-1">
-                            {providerLabel(c)}
-                            {c.info?.issuer ? ` · ${c.info.issuer}` : ''}
-                          </div>
-                        </div>
-                        {c.info && (
-                          <span
-                            className={`text-xs font-bold tabular-nums px-2.5 py-0.5 rounded-full shrink-0 ${
-                              c.info.expired
-                                ? 'bg-rose-500/15 text-rose-500'
-                                : warnSoon
-                                ? 'bg-amber-500/15 text-amber-600'
-                                : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                            }`}
-                          >
-                            {c.info.expired ? 'EXPIRED' : `${days}d`}
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="text-[11px] font-mono text-[var(--text-muted)] cs-tonal p-2.5 truncate">
-                        {isLocal && c.sourceCertPath ? `src: ${c.sourceCertPath}` : c.certPath}
-                      </div>
-
-                      {c.lastError && <p className="text-xs text-rose-500 font-mono">{c.lastError}</p>}
-
-                      <div
-                        className="flex items-center justify-between gap-2 pt-1"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <span className="text-[11px] text-[var(--text-muted)]">
-                          {isSelected
-                            ? lang === 'zh'
-                              ? '已选中（下方可一键应用）'
-                              : 'Selected'
-                            : lang === 'zh'
-                            ? '点击卡片选中'
-                            : 'Click to select'}
-                        </span>
-                        <div className="flex items-center gap-2">
-                          {isLocal && (
-                            <button
-                              disabled={busy}
-                              onClick={() => handleRenew(id, true)}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--bg-tonal)] hover:bg-[var(--bg-tonal-hover)]"
-                            >
-                              <FolderSync className="w-3.5 h-3.5" />
-                              {lang === 'zh' ? '重新同步' : 'Sync'}
-                            </button>
+                return (
+                  <div
+                    key={id}
+                    className={`cs-card p-5 space-y-3 transition border ${
+                      isApplied
+                        ? 'border-emerald-500/45'
+                        : 'border-[var(--border-subtle)]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          {healthy ? (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                          ) : (
+                            <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0" />
                           )}
-                          {c.provider.startsWith('acme-') && (
-                            <button
-                              disabled={busy}
-                              onClick={() => handleRenew(id, false)}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--bg-tonal)] hover:bg-[var(--bg-tonal-hover)]"
-                            >
-                              <RefreshCw className="w-3.5 h-3.5" />
-                              {t('renewNow')}
-                            </button>
+                          <span className="font-bold font-mono truncate">{c.domain}</span>
+                          {id !== c.domain && (
+                            <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-[var(--bg-tonal)] text-[var(--text-secondary)]">
+                              #{id}
+                            </span>
                           )}
-                          <button
-                            onClick={() => handleDelete(id)}
-                            className="p-1.5 rounded-lg bg-rose-500/10 text-rose-500 hover:bg-rose-500/20"
-                            title={t('delete')}
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {isWildcard && (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">
+                              *.{c.info?.wildcardBase}
+                            </span>
+                          )}
+                          {isApplied && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                              <Check className="w-3 h-3" />
+                              {lang === 'zh' ? '已应用' : 'Applied'}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs text-[var(--text-muted)] mt-1">
+                          {providerLabel(c)}
+                          {c.info?.issuer ? ` · ${c.info.issuer}` : ''}
                         </div>
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* One-Click Apply Selected Certificate Panel */}
-              {selectedCert && (
-                <div className="cs-card p-5 space-y-4 text-xs">
-                  <div className="flex items-center justify-between flex-wrap gap-2">
-                    <h3 className="text-sm font-bold flex items-center gap-2">
-                      <Sparkles className="w-4 h-4 text-[var(--accent)]" />
-                      {lang === 'zh' ? '一键应用证书与域名' : 'One-Click Apply Certificate & Domain'}
-                    </h3>
-                    <span className="font-mono text-[11px] px-2.5 py-1 rounded-full bg-[var(--bg-tonal)]">
-                      {selectedCert.domain}
-                      {certKey(selectedCert) !== selectedCert.domain ? ` (#${certKey(selectedCert)})` : ''}
-                    </span>
-                  </div>
-
-                  <p className="text-[var(--text-secondary)] leading-relaxed">
-                    {lang === 'zh'
-                      ? '点击「一键应用」后，将自动把对应域名填入面板公网域名、订阅链接以及所有需要 TLS 证书的节点，并锁定各处域名输入框（不再允许零散手改）。'
-                      : 'Automatically fills the domain into panel public host, subscription URLs, and all TLS inbounds, locking manual domain edits across the UI.'}
-                  </p>
-
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={applyToPanel}
-                      onChange={(e) => setApplyToPanel(e.target.checked)}
-                    />
-                    <span>
-                      {lang === 'zh'
-                        ? '同时用于面板 HTTPS（反代模式下自动忽略）'
-                        : 'Also use for panel HTTPS (ignored behind a reverse proxy)'}
-                    </span>
-                  </label>
-
-                  {selectedIsWildcard ? (
-                    <div className="cs-tonal p-4 space-y-2.5">
-                      <div className="font-semibold flex items-center gap-1.5">
-                        <Globe className="w-3.5 h-3.5 text-[var(--accent)]" />
-                        {lang === 'zh'
-                          ? `泛域名证书 (*.${selectedCert.info?.wildcardBase}) — 请输入子域名前缀`
-                          : `Wildcard Certificate (*.${selectedCert.info?.wildcardBase}) — Enter Subdomain Prefix`}
-                      </div>
-                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                        <div className="flex items-center flex-1">
-                          <input
-                            className="cs-input font-mono !rounded-r-none"
-                            placeholder={lang === 'zh' ? '如 jp、node、concord' : 'e.g. jp, node'}
-                            value={wildcardPrefix}
-                            onChange={(e) => setWildcardPrefix(e.target.value)}
-                          />
-                          <span className="px-3 py-2 rounded-r-xl border border-l-0 border-[var(--border-subtle)] bg-[var(--bg-surface)] font-mono text-[var(--text-secondary)] shrink-0">
-                            .{selectedCert.info?.wildcardBase}
-                          </span>
-                        </div>
-                        <button
-                          disabled={busy || !wildcardPrefix.trim()}
-                          onClick={handleApply}
-                          className="inline-flex items-center justify-center gap-1.5 px-5 py-2 rounded-xl font-semibold bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white shrink-0"
+                      {c.info && (
+                        <span
+                          className={`text-xs font-bold tabular-nums px-2.5 py-0.5 rounded-full shrink-0 ${
+                            c.info.expired
+                              ? 'bg-rose-500/15 text-rose-500'
+                              : warnSoon
+                              ? 'bg-amber-500/15 text-amber-600'
+                              : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                          }`}
                         >
-                          <Check className="w-3.5 h-3.5" />
-                          {busy ? '...' : lang === 'zh' ? '一键应用' : 'Apply Globally'}
+                          {c.info.expired ? 'EXPIRED' : `${days}d`}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="text-[11px] font-mono text-[var(--text-muted)] cs-tonal p-2.5 truncate">
+                      {isLocal && c.sourceCertPath ? `src: ${c.sourceCertPath}` : c.certPath}
+                    </div>
+
+                    {c.lastError && <p className="text-xs text-rose-500 font-mono">{c.lastError}</p>}
+
+                    <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
+                      <button
+                        disabled={busy || !c.exists}
+                        onClick={() => openApplyCert(c)}
+                        className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition disabled:opacity-50 ${
+                          isApplied
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25'
+                            : 'bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white'
+                        }`}
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        {isApplied
+                          ? isWildcard
+                            ? lang === 'zh'
+                              ? '更换前缀'
+                              : 'Change Prefix'
+                            : lang === 'zh'
+                            ? '重新应用'
+                            : 'Re-apply'
+                          : lang === 'zh'
+                          ? '应用证书'
+                          : 'Apply Cert'}
+                      </button>
+                      <div className="flex items-center gap-2">
+                        {isLocal && (
+                          <button
+                            disabled={busy}
+                            onClick={() => handleRenew(id, true)}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--bg-tonal)] hover:bg-[var(--bg-tonal-hover)]"
+                          >
+                            <FolderSync className="w-3.5 h-3.5" />
+                            {lang === 'zh' ? '重新同步' : 'Sync'}
+                          </button>
+                        )}
+                        {c.provider.startsWith('acme-') && (
+                          <button
+                            disabled={busy}
+                            onClick={() => handleRenew(id, false)}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--bg-tonal)] hover:bg-[var(--bg-tonal-hover)]"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            {t('renewNow')}
+                          </button>
+                        )}
+                        <button
+                          onClick={() => handleDelete(id)}
+                          className="p-1.5 rounded-lg bg-rose-500/10 text-rose-500 hover:bg-rose-500/20"
+                          title={t('delete')}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </div>
-                      <div className="text-[11px] text-[var(--text-muted)] font-mono">
-                        {lang === 'zh' ? '生效域名预览：' : 'Effective domain: '}
-                        <strong className="text-[var(--text-primary)]">{selectedPreviewDomain}</strong>
-                      </div>
                     </div>
-                  ) : (
-                    <div className="cs-tonal p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div className="space-y-0.5">
-                        <div className="text-[var(--text-muted)]">
-                          {lang === 'zh' ? '将统一应用以下域名' : 'Target domain to apply'}
-                        </div>
-                        <div className="font-mono font-bold text-sm">{selectedPreviewDomain}</div>
-                      </div>
-                      <button
-                        disabled={busy}
-                        onClick={handleApply}
-                        className="inline-flex items-center justify-center gap-1.5 px-5 py-2 rounded-xl font-semibold bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white shrink-0"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                        {busy ? '...' : lang === 'zh' ? '一键应用' : 'Apply Globally'}
-                      </button>
-                    </div>
-                  )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Wildcard Prefix Apply Modal */}
+          {applyModalCert && (
+            <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+              <div className="cs-card w-full max-w-md p-6 space-y-4 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold flex items-center gap-2">
+                    <Globe className="w-4 h-4 text-[var(--accent)]" />
+                    {lang === 'zh'
+                      ? `应用泛域名证书 (*.${applyModalCert.info?.wildcardBase})`
+                      : `Apply Wildcard Cert (*.${applyModalCert.info?.wildcardBase})`}
+                  </h3>
+                  <button
+                    onClick={() => setApplyModalCert(null)}
+                    className="p-1 rounded-lg hover:bg-[var(--bg-tonal)]"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
                 </div>
-              )}
-            </>
+
+                <p className="text-[var(--text-secondary)]">
+                  {lang === 'zh'
+                    ? '请输入子域名前缀，应用后将同步切换面板 HTTPS、订阅域名及所有 TLS 节点。'
+                    : 'Enter a subdomain prefix to apply across panel HTTPS, subscriptions, and TLS inbounds.'}
+                </p>
+
+                <div className="space-y-2">
+                  <div className="flex items-center">
+                    <input
+                      autoFocus
+                      className="cs-input font-mono !rounded-r-none"
+                      placeholder={lang === 'zh' ? '如 jp、node、concord' : 'e.g. jp, node'}
+                      value={wildcardPrefix}
+                      onChange={(e) => setWildcardPrefix(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && wildcardPrefix.trim() && !busy) {
+                          void handleConfirmModalApply();
+                        }
+                      }}
+                    />
+                    <span className="px-3 py-2 rounded-r-xl border border-l-0 border-[var(--border-subtle)] bg-[var(--bg-tonal)] font-mono text-[var(--text-secondary)] shrink-0">
+                      .{applyModalCert.info?.wildcardBase}
+                    </span>
+                  </div>
+                  <div className="cs-tonal p-3 space-y-1 text-[11px]">
+                    <div>
+                      <span className="text-[var(--text-muted)]">
+                        {lang === 'zh' ? '生效域名：' : 'Domain: '}
+                      </span>
+                      <span className="font-mono font-semibold">{modalPreviewDomain}</span>
+                    </div>
+                    {modalPreviewUrl && (
+                      <div className="break-all">
+                        <span className="text-[var(--text-muted)]">
+                          {lang === 'zh' ? '面板地址：' : 'Panel URL: '}
+                        </span>
+                        <span className="font-mono font-semibold text-[var(--accent-text)]">
+                          {modalPreviewUrl}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={applyToPanel}
+                    onChange={(e) => setApplyToPanel(e.target.checked)}
+                  />
+                  <span>
+                    {lang === 'zh'
+                      ? '同时用于面板 HTTPS（切换后自动热重载）'
+                      : 'Also use for panel HTTPS (hot-reloads automatically)'}
+                  </span>
+                </label>
+
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    onClick={() => setApplyModalCert(null)}
+                    className="px-4 py-2 rounded-xl font-semibold bg-[var(--bg-tonal)] hover:bg-[var(--bg-tonal-hover)]"
+                  >
+                    {t('cancel')}
+                  </button>
+                  <button
+                    disabled={busy || !wildcardPrefix.trim()}
+                    onClick={() => void handleConfirmModalApply()}
+                    className="inline-flex items-center gap-1.5 px-5 py-2 rounded-xl font-semibold bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    {busy ? '...' : lang === 'zh' ? '应用证书' : 'Apply Cert'}
+                  </button>
+                </div>
+              </div>
+            </div>
           )}
         </div>
       )}

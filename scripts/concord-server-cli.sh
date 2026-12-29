@@ -83,15 +83,14 @@ Service / 服务管理:
   upgrade | upgrade-core [TAG]  Upgrade panel or Concord core / 升级面板或 Concord 核心
   uninstall [--purge]        Uninstall (--purge deletes all data) / 卸载（--purge 同时清空数据）
 
-Panel HTTPS / 面板 HTTPS（模式 A 自签 / B 已有证书 / C ACME / D 反代）:
-  tls status [--json]        Show current panel TLS mode & cert / 查看面板当前 HTTPS 模式与证书
-  tls self-signed            Mode A: self-signed (access via IP) / 模式 A：自签证书（纯 IP 访问）
-  tls use-cert <id|domain>   Mode B: use a managed/existing cert / 模式 B：使用已有托管证书
-  tls acme <domain> [--http | --dns <provider> --dns-env K=V ...]
-                             Mode C: issue formal cert + auto-renew / 模式 C：ACME 申请并自动续期
+Certificates & Panel HTTPS / 证书与面板 HTTPS（一键切换，无需重装）:
+  tls status [--json]        Show current panel TLS cert & status / 查看面板当前 HTTPS 证书状态
   tls ip [PUBLIC_IP]         Issue free Let's Encrypt short-lived IP cert (TCP :80) & apply / 免费签发纯 IP 正式证书并一键应用
-  tls off                    Mode D: plain HTTP behind reverse proxy / 模式 D：明文 HTTP（反代模式）
-  tls auto                   Auto: applied cert if any, else self-signed / 自动模式
+  tls acme <domain> [--http | --dns <provider> --dns-env K=V ...]
+                             Issue domain cert with auto-renewal & apply / ACME 申请域名证书并一键应用
+  tls use-cert <id|domain>   Switch panel HTTPS to a managed cert / 切换面板为已有托管证书
+  tls self-signed            Switch panel HTTPS to self-signed fallback / 切换为自签证书（无域名兜底）
+  tls auto                   Auto: applied cert if any, else self-signed / 自动（有已应用证书则用它，否则自签）
 
 Certificates / 证书管理:
   cert list [--json]         List all managed certificates / 查看所有已有证书

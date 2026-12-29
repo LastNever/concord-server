@@ -62,8 +62,7 @@ Install or upgrade concord-server natively on Linux (systemd).
 Options / 参数:
   --port <PORT>          Panel port (default: 2053; auto-falls back to a random free port if occupied on fresh install)
                          面板端口（默认 2053；首次安装若被占用自动回退为随机空闲端口）
-  --bind <IP>            Panel bind address (default: 0.0.0.0; use 127.0.0.1 for SSH-tunnel/reverse-proxy only)
-                         面板监听地址（默认 0.0.0.0；仅反代或 SSH 隧道请用 127.0.0.1）
+  --bind <IP>            Panel bind address (default: 0.0.0.0) / 面板监听地址（默认 0.0.0.0）
   --path <PATH>          Secret panel URL prefix (auto-generated on fresh install) / 面板隐藏路径（首次自动生成）
   --no-path              Serve panel at root path / 使用根路径 /
   --secret <SECRET>      Panel login secret (auto-generated if omitted) / 面板登录密码（留空自动生成）
@@ -713,7 +712,7 @@ echo "  Panel URL / 面板地址   : ${PANEL_SCHEME}://${PUBLIC_IP}:${WEB_PORT}$
 if [[ "$IP_CERT_ISSUED" -eq 1 ]]; then
   echo "  TLS Note  / 证书提示   : Trusted Let's Encrypt IP certificate active (green lock + encrypted HTTPS subscriptions, auto-renewing) / 已启用 Let's Encrypt 纯 IP 正式证书（浏览器绿锁 + 加密在线订阅，自动续期）。"
 elif [[ "$PANEL_TLS" == "self-signed" ]]; then
-  echo "  TLS Note  / 证书提示   : Self-signed HTTPS (Mode A) — open via the pure IP URL above (NOT a domain with HSTS) and accept the browser warning once / 当前为自签 HTTPS（模式 A），请直接用上方纯 IP 打开（不要用开了 HSTS 的域名），浏览器点“高级→继续前往”即可。"
+  echo "  TLS Note  / 证书提示   : Self-signed HTTPS — open via the pure IP URL above (NOT a domain with HSTS) and accept the browser warning once / 当前为自签 HTTPS（无域名兜底），请直接用上方纯 IP 打开（不要用开了 HSTS 的域名），浏览器点“高级→继续前往”即可。"
 fi
 if [[ "$BIND_HOST" == "127.0.0.1" ]]; then
   echo "  SSH Tunnel / SSH 隧道  : ssh -N -L ${WEB_PORT}:127.0.0.1:${WEB_PORT} root@${PUBLIC_IP}"
@@ -740,6 +739,5 @@ echo "         concord-server tls ip                             # free Let's En
 echo "         concord-server tls acme your.domain.com          # HTTP-01 new cert + auto-renew / 域名新签发并自动续期"
 echo "         concord-server cert link your.domain.com --cert /path/fullchain.pem --key /path/privkey.pem"
 echo "         concord-server cert apply your.domain.com        # apply to nodes + panel HTTPS / 一键应用到节点与面板"
-echo "    4) Behind a reverse proxy? / 走反代？  concord-server tls off"
-echo "    5) Health check / 自检状态：           concord-server doctor"
+echo "    4) Health check / 自检状态：           concord-server doctor"
 echo "========================================================================="

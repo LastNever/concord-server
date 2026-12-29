@@ -99,6 +99,15 @@ pub struct FirewallActionResult {
     pub cloud_hint: bool,
 }
 
+pub fn detect_hostname() -> String {
+    read_trimmed("/proc/sys/kernel/hostname")
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "concord-vps".into())
+}
+
 pub fn collect_metrics() -> SystemMetrics {
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -113,10 +122,7 @@ pub fn collect_metrics() -> SystemMetrics {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         kernel: read_trimmed("/proc/sys/kernel/osrelease").unwrap_or_else(|| "unknown".into()),
-        hostname: read_trimmed("/proc/sys/kernel/hostname")
-            .or_else(|| std::env::var("HOSTNAME").ok())
-            .or_else(|| std::env::var("COMPUTERNAME").ok())
-            .unwrap_or_else(|| "concord-vps".into()),
+        hostname: detect_hostname(),
         uptime_seconds: read_uptime(),
         cpu_cores,
         load_avg: read_loadavg(),

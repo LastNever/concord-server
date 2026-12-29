@@ -40,17 +40,6 @@ fn main() {
 
 /// Resolve panel TLS cert/key PEM paths, generating+persisting a self-signed
 /// pair on first use. Returns None for plain HTTP mode.
-fn detect_public_ip() -> Option<String> {
-    if let Ok(v) = std::env::var("CONCORD_PUBLIC_IP") {
-        if !v.trim().is_empty() {
-            return Some(v.trim().to_string());
-        }
-    }
-    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
-    sock.local_addr().ok().map(|a| a.ip().to_string())
-}
-
 fn panel_tls_paths(
     cfg: &AppConfig,
     mode: &str,
@@ -72,49 +61,13 @@ fn panel_tls_paths(
                 std::process::exit(1);
             }
         },
-        "self-signed" => {
-            let dir = cfg.state_dir.join("panel-tls");
-            let cert_path = dir.join("cert.pem");
-            let key_path = dir.join("key.pem");
-            if !cert_path.is_file() || !key_path.is_file() {
-                let domain = if domain.is_empty() {
-                    "localhost".to_string()
-                } else {
-                    domain.to_string()
-                };
-                let mut extra_sans = vec!["localhost".to_string()];
-                if let Some(ip) = detect_public_ip() {
-                    extra_sans.push(ip);
-                }
-                let (cert_pem, key_pem) = match concord_serverd::crypto::generate_self_signed_cert_with_sans(
-                    &domain,
-                    &extra_sans,
-                ) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            error!("failed to generate panel self-signed cert: {e}");
-                            std::process::exit(1);
-                        }
-                    };
-                if let Err(e) = std::fs::create_dir_all(&dir)
-                    .and_then(|_| std::fs::write(&cert_path, cert_pem))
-                    .and_then(|_| std::fs::write(&key_path, key_pem))
-                {
-                    error!("failed to persist panel TLS cert: {e}");
-                    std::process::exit(1);
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        &key_path,
-                        std::fs::Permissions::from_mode(0o600),
-                    );
-                }
-                info!("Generated panel self-signed TLS cert for {domain} in {}", dir.display());
+        "self-signed" => match concord_serverd::server::ensure_panel_self_signed_cert(cfg, domain) {
+            Ok(pair) => Some(pair),
+            Err(e) => {
+                error!("failed to ensure panel self-signed cert: {e}");
+                std::process::exit(1);
             }
-            Some((cert_path, key_path))
-        }
+        },
         _ => None,
     }
 }

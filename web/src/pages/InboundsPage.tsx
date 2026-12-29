@@ -542,57 +542,143 @@ export function InboundsPage({ notify }: { notify: (msg: string, err?: boolean) 
               </label>
             </div>
 
-            {/* Paired IPv6 Creation Toggle (only when creating a new inbound) */}
-            {isNew && (
-              <div className="cs-tonal p-4 space-y-3 text-xs">
-                <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={alsoIpv6}
-                    onChange={(e) => {
-                      const next = e.target.checked;
-                      setAlsoIpv6(next);
-                      if (next && !ipv6Port) {
-                        const n = parseInt(editing.port, 10);
-                        if (Number.isFinite(n)) setIpv6Port(String(n + 1));
-                      }
-                    }}
-                  />
+            {/* IP Family / IPv6 Controls (Create & Edit) */}
+            <div className="cs-tonal p-4 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold flex items-center gap-1.5">
                   <Globe className="w-3.5 h-3.5 text-sky-500" />
-                  {lang === 'zh'
-                    ? '同时启用 IPv6（创建一个同协议的 IPv6 节点）'
-                    : 'Also enable IPv6 (create a paired IPv6 inbound with the same protocol)'}
-                </label>
-                {alsoIpv6 && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
-                    <label className="space-y-1">
-                      <span>{lang === 'zh' ? 'IPv6 节点监听端口（自动错开）' : 'IPv6 Listen Port'}</span>
-                      <input
-                        className="cs-input font-mono"
-                        placeholder="自动分配"
-                        value={ipv6Port}
-                        onChange={(e) => setIpv6Port(e.target.value)}
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span>
-                        {lang === 'zh'
-                          ? 'IPv6 对外连接地址（自动探测本机公网 IPv6）'
-                          : 'IPv6 Public Address (auto-detected)'}
-                      </span>
-                      <input
-                        className="cs-input font-mono"
-                        placeholder={
-                          detectedIpv6 || (lang === 'zh' ? '未检测到全局 IPv6，可手动填写' : 'Optional IPv6 address')
-                        }
-                        value={ipv6Host}
-                        onChange={(e) => setIpv6Host(e.target.value)}
-                      />
-                    </label>
-                  </div>
-                )}
+                  {lang === 'zh' ? 'IP 协议族 / IPv6 设置' : 'IP Family / IPv6 Settings'}
+                </div>
+                <div className="inline-flex p-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] gap-0.5">
+                  {(['ipv4', 'ipv6'] as const).map((fam) => {
+                    const active = (editing.ipFamily || 'ipv4') === fam;
+                    return (
+                      <button
+                        key={fam}
+                        type="button"
+                        onClick={() => {
+                          if (fam === 'ipv6') {
+                            setEditing({
+                              ...editing,
+                              ipFamily: 'ipv6',
+                              listen:
+                                editing.listen === '0.0.0.0' || !editing.listen.trim()
+                                  ? '::'
+                                  : editing.listen,
+                              publicHost: editing.publicHost || detectedIpv6,
+                            });
+                          } else {
+                            setEditing({
+                              ...editing,
+                              ipFamily: 'ipv4',
+                              listen: editing.listen === '::' ? '0.0.0.0' : editing.listen,
+                            });
+                          }
+                        }}
+                        className={`px-2.5 py-1 rounded-md font-semibold transition ${
+                          active
+                            ? 'bg-[var(--accent)] text-white'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {fam === 'ipv4' ? 'IPv4 (0.0.0.0)' : 'IPv6 (::)'}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            )}
+
+              <p className="text-[11px] text-[var(--text-muted)]">
+                {lang === 'zh'
+                  ? '提示：「设置 → 启用 IPv6」仅控制核心出站与订阅配置是否启用 IPv6；节点是否使用 IPv6 监听在此处按节点单独设置。'
+                  : 'Note: "Settings → Enable IPv6" only controls core outbound & subscription YAML; set per-node IPv6 listening here.'}
+              </p>
+
+              {isNew && editing.ipFamily !== 'ipv6' ? (
+                <>
+                  <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={alsoIpv6}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setAlsoIpv6(next);
+                        if (next && !ipv6Port) {
+                          const n = parseInt(editing.port, 10);
+                          if (Number.isFinite(n)) setIpv6Port(String(n + 1));
+                        }
+                      }}
+                    />
+                    {lang === 'zh'
+                      ? '同时启用 IPv6（额外创建一个同协议的 IPv6 节点）'
+                      : 'Also enable IPv6 (create a paired IPv6 inbound with the same protocol)'}
+                  </label>
+                  {alsoIpv6 && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                      <label className="space-y-1">
+                        <span>{lang === 'zh' ? 'IPv6 节点监听端口（自动错开）' : 'IPv6 Listen Port'}</span>
+                        <input
+                          className="cs-input font-mono"
+                          placeholder="自动分配"
+                          value={ipv6Port}
+                          onChange={(e) => setIpv6Port(e.target.value)}
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span>
+                          {lang === 'zh'
+                            ? 'IPv6 对外连接地址（自动探测本机公网 IPv6）'
+                            : 'IPv6 Public Address (auto-detected)'}
+                        </span>
+                        <input
+                          className="cs-input font-mono"
+                          placeholder={
+                            detectedIpv6 || (lang === 'zh' ? '未检测到全局 IPv6，可手动填写' : 'Optional IPv6 address')
+                          }
+                          value={ipv6Host}
+                          onChange={(e) => setIpv6Host(e.target.value)}
+                        />
+                      </label>
+                    </div>
+                  )}
+                </>
+              ) : (
+                editing.ipFamily !== 'ipv6' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--border-subtle)]">
+                    <span className="text-[11px] text-[var(--text-secondary)]">
+                      {lang === 'zh'
+                        ? '希望保留 IPv4 节点的同时再加一个同协议 IPv6 节点？'
+                        : 'Want to keep this IPv4 node and add a paired IPv6 node?'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const basePort = parseInt(editing.port, 10);
+                        const nextPort = Number.isFinite(basePort) ? String(basePort + 1) : editing.port;
+                        const cloned: Inbound = {
+                          ...structuredClone(editing),
+                          id: '',
+                          name: `${editing.name}-v6`,
+                          remark: editing.remark ? `${editing.remark}-IPv6` : `${editing.name}-IPv6`,
+                          ipFamily: 'ipv6',
+                          listen: '::',
+                          port: nextPort,
+                          portHopping: '',
+                          publicHost: detectedIpv6,
+                        };
+                        setAlsoIpv6(false);
+                        setIsNew(true);
+                        setEditing(cloned);
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-semibold hover:bg-[var(--bg-tonal-hover)]"
+                    >
+                      <Plus className="w-3.5 h-3.5 text-sky-500" />
+                      {lang === 'zh' ? '另建配对 IPv6 节点' : 'Clone as IPv6 Node'}
+                    </button>
+                  </div>
+                )
+              )}
+            </div>
 
             {/* Protocol-specific credentials */}
             {editing.protocol === 'shadowsocks' ? (

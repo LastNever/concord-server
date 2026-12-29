@@ -24,6 +24,14 @@ export function getBasePath(): string {
   return raw.replace(/\/+$/, '');
 }
 
+export function buildPanelUrl(host: string, scheme = 'https:'): string {
+  const normalizedScheme = scheme.endsWith(':') ? scheme : `${scheme}:`;
+  const cleanHost = (host || window.location.hostname).trim().replace(/^\[|\]$/g, '');
+  const formattedHost = cleanHost.includes(':') ? `[${cleanHost}]` : cleanHost;
+  const port = window.location.port ? `:${window.location.port}` : '';
+  return `${normalizedScheme}//${formattedHost}${port}${getBasePath()}/`;
+}
+
 let onUnauthorized: (() => void) | null = null;
 export function setUnauthorizedHandler(fn: () => void) {
   onUnauthorized = fn;
@@ -175,6 +183,9 @@ export const api = {
   applyCert: (domain: string, prefix = '', panel = true) =>
     req<{
       ok: boolean;
+      panelSwitched?: boolean;
+      panelSwitchError?: string;
+      panelEffectiveMode?: string;
       appliedCertDomain: string;
       appliedDomain: string;
       updatedInbounds: number;
@@ -192,10 +203,13 @@ export const api = {
       envExplicit: boolean;
       appliedCertDomain: string;
       appliedDomain: string;
+      basePath?: string;
+      webPort?: number;
+      detectedIpv4?: string;
       cert: { subject: string; issuer: string; isSelfSigned?: boolean; daysRemaining?: number } | null;
     }>('/api/panel-tls'),
   setPanelTls: (mode: string, domain = '') =>
-    req<{ ok: boolean; switched: boolean; needsRestart: boolean }>('/api/panel-tls', {
+    req<{ ok: boolean; effectiveMode?: string; switched: boolean; needsRestart: boolean }>('/api/panel-tls', {
       method: 'PUT',
       body: JSON.stringify({ mode, domain }),
     }),

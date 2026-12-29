@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
 import {
   ArrowUpCircle,
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   ExternalLink,
   KeyRound,
@@ -11,7 +13,7 @@ import {
   Save,
   Upload,
 } from 'lucide-react';
-import { api, formatBytes } from '../api';
+import { api, buildPanelUrl, formatBytes } from '../api';
 import { useI18n } from '../i18n';
 import type { CoreUpdateInfo, PanelUpdateInfo, ServerSettings } from '../types';
 
@@ -24,6 +26,8 @@ export function SettingsPage({ notify }: { notify: (msg: string, err?: boolean) 
   const [saving, setSaving] = useState(false);
   const [panelTls, setPanelTls] = useState<Awaited<ReturnType<typeof api.panelTls>> | null>(null);
   const [tlsBusy, setTlsBusy] = useState(false);
+  const [tlsSwitched, setTlsSwitched] = useState(false);
+  const [copiedPanelUrl, setCopiedPanelUrl] = useState(false);
 
   const [coreUpdate, setCoreUpdate] = useState<CoreUpdateInfo | null>(null);
   const [panelUpdate, setPanelUpdate] = useState<PanelUpdateInfo | null>(null);
@@ -175,55 +179,171 @@ export function SettingsPage({ notify }: { notify: (msg: string, err?: boolean) 
       {/* Panel HTTPS */}
       <div className="cs-card p-5 space-y-3 text-xs">
         <h2 className="text-sm font-bold">{lang === 'zh' ? '面板 HTTPS' : 'Panel HTTPS'}</h2>
-        {panelTls ? (
-          <>
-            <p className="text-[var(--text-muted)]">
-              {lang === 'zh' ? '当前模式' : 'Current mode'}:{' '}
-              <b>{panelTls.effectiveMode}</b>
-              {panelTls.cert && (
-                <> · {panelTls.cert.subject} · {panelTls.cert.issuer}
-                {typeof panelTls.cert.daysRemaining === 'number' &&
-                  ` · ${panelTls.cert.daysRemaining}${lang === 'zh' ? ' 天后到期' : 'd left'}`}</>
-              )}
-              {panelTls.envExplicit &&
-                (lang === 'zh' ? '（由环境变量锁定，Web 修改重启后不生效）' : ' (locked by env)')}
-            </p>
-            <div className="flex flex-wrap gap-2">
-              {[
-                ['', lang === 'zh' ? '自动（已应用证书/自签）' : 'Auto'],
-                ['self-signed', lang === 'zh' ? '自签（无域名）' : 'Self-signed'],
-                ['off', lang === 'zh' ? '明文（反代）' : 'Off (reverse proxy)'],
-              ].map(([mode, label]) => (
-                <button
-                  key={mode}
-                  disabled={tlsBusy}
-                  className="cs-btn"
-                  onClick={async () => {
-                    setTlsBusy(true);
-                    try {
-                      const r = await api.setPanelTls(mode);
-                      notify(
-                        r.needsRestart
-                          ? lang === 'zh' ? '已保存，重启面板后生效' : 'Saved; restart panel to apply'
-                          : lang === 'zh' ? '已切换' : 'Switched'
-                      );
-                      setPanelTls(await api.panelTls());
-                    } catch (e) {
-                      notify(e instanceof Error ? e.message : 'Failed', true);
-                    } finally { setTlsBusy(false); }
-                  }}
+        {panelTls ? (() => {
+          const isSelfSignedActive =
+            panelTls.effectiveMode === 'self-signed' ||
+            Boolean(panelTls.cert?.isSelfSigned);
+          const modeLabel =
+            panelTls.effectiveMode === 'off'
+              ? lang === 'zh' ? '明文 HTTP' : 'Plain HTTP'
+              : panelTls.effectiveMode === 'self-signed'
+              ? lang === 'zh' ? '自签证书（无域名兜底）' : 'Self-Signed (Fallback)'
+              : panelTls.effectiveMode === 'file'
+              ? lang === 'zh' ? '自定义证书文件' : 'Custom PEM File'
+              : isSelfSignedActive
+              ? lang === 'zh' ? '托管自签证书' : 'Managed Self-Signed'
+              : lang === 'zh' ? '正式证书' : 'Trusted Certificate';
+          const scheme = panelTls.effectiveMode === 'off' ? 'http:' : 'https:';
+          const curHost = window.location.hostname.replace(/^\[|\]$/g, '');
+          const curIsIp = /^(\d{1,3}\.){3}\d{1,3}$/.test(curHost) || curHost.includes(':');
+          const safeApplied =
+            panelTls.appliedDomain &&
+            !panelTls.appliedDomain.endsWith('.local') &&
+            !panelTls.appliedDomain.startsWith('*.')
+              ? panelTls.appliedDomain
+              : '';
+          const preferredHost =
+            panelTls.effectiveMode === 'self-signed'
+              ? curIsIp
+                ? curHost
+                : panelTls.detectedIpv4 || curHost
+              : safeApplied || curHost;
+          const panelUrl = buildPanelUrl(preferredHost, scheme);
+          const activeSetting =
+            panelTls.settingMode || (panelTls.effectiveMode === 'off' ? 'off' : '');
+
+          return (
+            <>
+              <div className="flex flex-wrap items-center gap-2 text-[var(--text-secondary)]">
+                <span>{lang === 'zh' ? '当前状态' : 'Current'}:</span>
+                <span
+                  className={`px-2 py-0.5 rounded-full font-semibold ${
+                    panelTls.effectiveMode === 'off'
+                      ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                      : isSelfSignedActive
+                      ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                      : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                  }`}
                 >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <p className="text-[var(--text-muted)]">
-              {lang === 'zh'
-                ? '自签模式请用纯 IP 访问（不要用开了 HSTS 的域名，否则浏览器会拦截）。有域名想用正式证书：到「证书与续期」页申请或关联证书后一键应用，面板会自动热切换；或用 CLI：concord-server tls acme 你的域名'
-                : 'In self-signed mode, access via pure IP (domains with HSTS will be blocked by browsers). For a formal cert, apply one on the Certificates page; the panel hot-switches automatically. Or CLI: concord-server tls acme your.domain'}
-            </p>
-          </>
-        ) : (
+                  {modeLabel}
+                </span>
+                {panelTls.cert && (
+                  <span className="font-mono">
+                    {panelTls.cert.subject} · {panelTls.cert.issuer}
+                    {typeof panelTls.cert.daysRemaining === 'number' &&
+                      ` · ${panelTls.cert.daysRemaining}${lang === 'zh' ? ' 天后到期' : 'd left'}`}
+                  </span>
+                )}
+                {panelTls.envExplicit && (
+                  <span className="text-amber-600 dark:text-amber-400">
+                    {lang === 'zh' ? '（由环境变量锁定，重启后将被覆盖）' : '(locked by env on restart)'}
+                  </span>
+                )}
+              </div>
+
+              <div className={`cs-tonal px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 ${tlsSwitched ? 'ring-2 ring-emerald-500/35' : ''}`}>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-[var(--text-muted)] shrink-0 font-medium">
+                    {lang === 'zh' ? '面板地址' : 'Panel URL'}:
+                  </span>
+                  <a
+                    href={panelUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="font-mono font-semibold text-[var(--accent-text)] hover:underline truncate"
+                  >
+                    {panelUrl}
+                  </a>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    onClick={() => {
+                      navigator.clipboard.writeText(panelUrl);
+                      setCopiedPanelUrl(true);
+                      setTimeout(() => setCopiedPanelUrl(false), 1500);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-semibold"
+                  >
+                    {copiedPanelUrl ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                    {copiedPanelUrl ? t('copied') : t('copy')}
+                  </button>
+                  <a
+                    href={panelUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white font-semibold"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    {lang === 'zh' ? '打开' : 'Open'}
+                  </a>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                {(
+                  [
+                    ['', lang === 'zh' ? '自动（已应用证书/自签）' : 'Auto'],
+                    ['self-signed', lang === 'zh' ? '自签（无域名）' : 'Self-signed'],
+                    ['off', lang === 'zh' ? '明文 HTTP' : 'Plain HTTP'],
+                  ] as const
+                ).map(([mode, label]) => {
+                  const isActive =
+                    (mode === '' && (activeSetting === '' || activeSetting === 'cert')) ||
+                    activeSetting === mode;
+                  return (
+                    <button
+                      key={mode}
+                      disabled={tlsBusy}
+                      className={`px-3 py-1.5 rounded-xl font-semibold transition disabled:opacity-50 ${
+                        isActive
+                          ? 'bg-[var(--accent)] text-white'
+                          : 'bg-[var(--bg-tonal)] hover:bg-[var(--bg-tonal-hover)] text-[var(--text-primary)]'
+                      }`}
+                      onClick={async () => {
+                        setTlsBusy(true);
+                        try {
+                          const r = await api.setPanelTls(mode);
+                          const updated = await api.panelTls();
+                          setPanelTls(updated);
+                          setTlsSwitched(true);
+                          notify(
+                            r.needsRestart
+                              ? lang === 'zh'
+                                ? '已保存，重启面板后生效'
+                                : 'Saved; restart panel to apply'
+                              : lang === 'zh'
+                              ? '已热切换生效，请使用上方最新面板地址访问'
+                              : 'Switched live; use the Panel URL shown above'
+                          );
+                        } catch (e) {
+                          notify(e instanceof Error ? e.message : 'Failed', true);
+                        } finally {
+                          setTlsBusy(false);
+                        }
+                      }}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <p className="text-[var(--text-muted)]">
+                {panelTls.effectiveMode === 'off'
+                  ? lang === 'zh'
+                    ? '当前面板使用明文 HTTP 监听。如需启用原生 HTTPS，请切换到「自动」或「自签」并重启面板。'
+                    : 'Panel is serving plain HTTP. Switch to Auto or Self-signed and restart to enable native HTTPS.'
+                  : isSelfSignedActive
+                  ? lang === 'zh'
+                    ? '当前为自签证书，请用上方纯 IP 地址访问（不要用开了 HSTS 的域名，否则浏览器会拦截）。如需正式绿锁证书，到「证书与续期」页点击卡片上的「应用证书」即可热切换。'
+                    : 'Currently self-signed—open via pure IP (HSTS domains will be blocked). Apply a trusted cert on the Certificates page to hot-switch.'
+                  : lang === 'zh'
+                  ? '当前已启用正式证书，证书续期或同步后 60 秒内自动热重载，无需重启面板。'
+                  : 'Trusted certificate is active and hot-reloads within 60 seconds after renewal or sync.'}
+              </p>
+            </>
+          );
+        })() : (
           <p className="text-[var(--text-muted)]">…</p>
         )}
       </div>
@@ -282,13 +402,21 @@ export function SettingsPage({ notify }: { notify: (msg: string, err?: boolean) 
             </select>
           </label>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 self-end">
-            <label className="cs-tonal p-3 flex items-center gap-2 cursor-pointer">
+            <label className="cs-tonal p-3 flex items-start gap-2 cursor-pointer">
               <input
                 type="checkbox"
+                className="mt-0.5"
                 checked={settings.ipv6}
                 onChange={(e) => setSettings({ ...settings, ipv6: e.target.checked })}
               />
-              <span>{lang === 'zh' ? '启用 IPv6' : 'Enable IPv6'}</span>
+              <div>
+                <div>{lang === 'zh' ? '启用 IPv6' : 'Enable IPv6'}</div>
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                  {lang === 'zh'
+                    ? '控制核心出站与订阅配置是否启用 IPv6（不会改动已有节点的监听地址）'
+                    : 'Toggles IPv6 for core outbound & client subscription YAML (does not alter existing inbounds)'}
+                </div>
+              </div>
             </label>
             <label className="cs-tonal p-3 flex items-center gap-2 cursor-pointer">
               <input

@@ -677,12 +677,44 @@ if [[ "$NO_START" -eq 0 && "$HAS_SYSTEMD" -eq 1 ]] && systemctl is-active --quie
   fi
 fi
 
+# Optional: When --acme is enabled on a fresh install with port 80 free, try issuing a free
+# Let's Encrypt short-lived IP certificate so pure-IP panel & subscriptions get trusted HTTPS.
+IP_CERT_ISSUED=0
+if [[ "$NO_START" -eq 0 && "$HAS_SYSTEMD" -eq 1 && "$IS_UPGRADE" -eq 0 && "$INSTALL_ACME" -eq 1 && "$TLS_EXPLICIT" -eq 0 && "$PANEL_TLS" == "self-signed" ]] \
+   && [[ "$PUBLIC_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+   && ! host_port_in_use 80 \
+   && [[ "$SECRET_DISPLAY" != "(from CONCORD_WEB_SECRET)" ]] \
+   && systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+  info "Port 80 is free; attempting free Let's Encrypt IP certificate for ${PUBLIC_IP} (timeout 30s) / 检测到 80 端口空闲，尝试为 ${PUBLIC_IP} 自动申请免费 Let's Encrypt 纯 IP 正式证书..."
+  PANEL_SCHEME="https"
+  API_BASE="${PANEL_SCHEME}://127.0.0.1:${WEB_PORT}${BASE_PATH}"
+  if curl -kfsS --max-time 35 -X POST "${API_BASE}/api/certs/acme" \
+    -H "Authorization: Bearer ${SECRET_DISPLAY}" \
+    -H "Content-Type: application/json" \
+    -d "{\"domain\":\"${PUBLIC_IP}\",\"mode\":\"acme-http\",\"ca\":\"letsencrypt\",\"autoRenew\":true,\"timeoutSecs\":30}" >/dev/null 2>&1; then
+    if curl -kfsS --max-time 15 -X POST "${API_BASE}/api/certs/${PUBLIC_IP}/apply" \
+      -H "Authorization: Bearer ${SECRET_DISPLAY}" \
+      -H "Content-Type: application/json" \
+      -d '{"panel":true}' >/dev/null 2>&1; then
+      IP_CERT_ISSUED=1
+      PANEL_TLS="cert"
+      ok "Let's Encrypt IP certificate issued & applied for ${PUBLIC_IP} (auto-renews every ~4 days) / 已自动签发并应用纯 IP 正式证书（绿锁 HTTPS + 在线加密订阅就绪，自动续期）！"
+    fi
+  else
+    warn "Could not issue Let's Encrypt IP cert (TCP 80 may be blocked by cloud firewall); kept self-signed HTTPS. Open TCP 80 and run 'concord-server tls ip', or enable HTTP subscription fallback in panel / 80 端口公网不可达，已保留自签 HTTPS；放行云防火墙 80 后执行 concord-server tls ip 即可换正式 IP 证书，或在面板开启 HTTP 订阅兜底。"
+  fi
+fi
+
 echo ""
 echo "========================================================================="
 ok "Concord Server installation complete! / Concord Server 安装完成！"
 PANEL_SCHEME="http"; [[ "$PANEL_TLS" != "off" ]] && PANEL_SCHEME="https"
 echo "  Panel URL / 面板地址   : ${PANEL_SCHEME}://${PUBLIC_IP}:${WEB_PORT}${BASE_PATH}/"
-[[ "$PANEL_TLS" == "self-signed" ]] && echo "  TLS Note  / 证书提示   : Self-signed HTTPS (Mode A) — open via the pure IP URL above (NOT a domain with HSTS) and accept the browser warning once / 当前为自签 HTTPS（模式 A），请直接用上方纯 IP 打开（不要用开了 HSTS 的域名），浏览器点“高级→继续前往”即可。"
+if [[ "$IP_CERT_ISSUED" -eq 1 ]]; then
+  echo "  TLS Note  / 证书提示   : Trusted Let's Encrypt IP certificate active (green lock + encrypted HTTPS subscriptions, auto-renewing) / 已启用 Let's Encrypt 纯 IP 正式证书（浏览器绿锁 + 加密在线订阅，自动续期）。"
+elif [[ "$PANEL_TLS" == "self-signed" ]]; then
+  echo "  TLS Note  / 证书提示   : Self-signed HTTPS (Mode A) — open via the pure IP URL above (NOT a domain with HSTS) and accept the browser warning once / 当前为自签 HTTPS（模式 A），请直接用上方纯 IP 打开（不要用开了 HSTS 的域名），浏览器点“高级→继续前往”即可。"
+fi
 if [[ "$BIND_HOST" == "127.0.0.1" ]]; then
   echo "  SSH Tunnel / SSH 隧道  : ssh -N -L ${WEB_PORT}:127.0.0.1:${WEB_PORT} root@${PUBLIC_IP}"
 else
@@ -702,9 +734,10 @@ echo "    1) Open the pure-IP Panel URL above and log in with the Secret."
 echo "       用上方纯 IP 链接打开面板并输入登录密码登录（自签证书首次点“继续前往”）。"
 echo "    2) Manage nodes in Web UI, or run:  concord-server inbound list"
 echo "       在面板管理节点、下载 YAML/复制节点链接，或执行 concord-server inbound list。"
-echo "    3) Have a domain? Upgrade to a formal cert anytime (no reinstall):"
-echo "       有域名？随时无缝升级正式证书（无需重装）："
-echo "         concord-server tls acme your.domain.com          # HTTP-01 new cert + auto-renew / 新签发并自动续期"
+echo "    3) Upgrade to a formal cert anytime (no reinstall):"
+echo "       无域名(放行80)或有域名均可随时升级正式证书（无需重装）："
+echo "         concord-server tls ip                             # free Let's Encrypt IP cert (:80) / 免费纯 IP 正式证书"
+echo "         concord-server tls acme your.domain.com          # HTTP-01 new cert + auto-renew / 域名新签发并自动续期"
 echo "         concord-server cert link your.domain.com --cert /path/fullchain.pem --key /path/privkey.pem"
 echo "         concord-server cert apply your.domain.com        # apply to nodes + panel HTTPS / 一键应用到节点与面板"
 echo "    4) Behind a reverse proxy? / 走反代？  concord-server tls off"

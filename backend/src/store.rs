@@ -313,6 +313,9 @@ pub struct ServerSettings {
     pub ipv6: bool,
     #[serde(default = "default_true", rename = "subEnabled")]
     pub sub_enabled: bool,
+    /// Allow plain HTTP GET on /sub/<token> even while panel stays on HTTPS (no-domain fallback, default false)
+    #[serde(default, rename = "subAllowHttp")]
+    pub sub_allow_http: bool,
     #[serde(default = "default_sub_token", rename = "subToken")]
     pub sub_token: String,
     /// Automatically open/close host firewall ports when adding/toggling/deleting inbounds
@@ -346,6 +349,7 @@ impl Default for ServerSettings {
             log_level: default_log_level(),
             ipv6: true,
             sub_enabled: true,
+            sub_allow_http: false,
             sub_token: default_sub_token(),
             auto_manage_firewall: true,
             auto_update_panel: true,

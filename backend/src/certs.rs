@@ -42,6 +42,9 @@ pub struct IssueAcmeRequest {
     pub ca: String,
     #[serde(default = "default_true", rename = "autoRenew")]
     pub auto_renew: bool,
+    /// Optional issuance timeout in seconds (15..=180, default 180)
+    #[serde(default, rename = "timeoutSecs")]
+    pub timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -288,15 +291,59 @@ impl CertManager {
 
     pub async fn issue_acme(&self, req: IssueAcmeRequest) -> Result<CertView, String> {
         let domain = sanitize_domain(&req.domain)?;
+        let is_ip = is_ip_literal(&domain);
+        if is_ip {
+            if !is_public_ip(&domain) {
+                return Err(
+                    "IP address must be publicly routable for Let's Encrypt IP certificates".into(),
+                );
+            }
+            if req.mode == "acme-dns" {
+                return Err(
+                    "IP address certificates only support HTTP-01 mode (acme-http) on TCP port 80"
+                        .into(),
+                );
+            }
+        }
         let acme_bin = find_acme_sh().ok_or_else(|| {
             "acme.sh is not installed. Run `curl https://get.acme.sh | sh` or re-run install.sh with `--acme`."
                 .to_string()
         })?;
 
-        let ca = match req.ca.trim().to_ascii_lowercase().as_str() {
-            "zerossl" => "zerossl",
-            _ => "letsencrypt",
+        let ca = if is_ip {
+            "letsencrypt"
+        } else {
+            match req.ca.trim().to_ascii_lowercase().as_str() {
+                "zerossl" => "zerossl",
+                _ => "letsencrypt",
+            }
         };
+
+        // Ensure acme.sh supports --cert-profile when issuing a short-lived IP certificate
+        if is_ip {
+            let has_profile = Command::new(&acme_bin)
+                .arg("--help")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .await
+                .ok()
+                .is_some_and(|o| {
+                    String::from_utf8_lossy(&o.stdout).contains("cert-profile")
+                        || String::from_utf8_lossy(&o.stderr).contains("cert-profile")
+                });
+            if !has_profile {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    Command::new(&acme_bin)
+                        .arg("--upgrade")
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output(),
+                )
+                .await;
+            }
+        }
 
         // Ensure CA server is configured
         let mut reg = Command::new(&acme_bin);
@@ -325,6 +372,10 @@ impl CertManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        if is_ip {
+            issue.arg("--cert-profile").arg("shortlived");
+        }
+
         let provider = if req.mode == "acme-dns" {
             let dp = req.dns_provider.trim();
             if dp.is_empty() {
@@ -345,9 +396,15 @@ impl CertManager {
             "acme-http".to_string()
         };
 
-        let out = tokio::time::timeout(Duration::from_secs(180), issue.output())
+        let timeout_secs = if req.timeout_secs == 0 {
+            180
+        } else {
+            req.timeout_secs.clamp(15, 180)
+        };
+        issue.kill_on_drop(true);
+        let out = tokio::time::timeout(Duration::from_secs(timeout_secs), issue.output())
             .await
-            .map_err(|_| "acme.sh issuance timed out after 180s".to_string())?
+            .map_err(|_| format!("acme.sh issuance timed out after {timeout_secs}s"))?
             .map_err(|e| format!("run acme.sh: {e}"))?;
 
         if !out.status.success() {
@@ -493,13 +550,13 @@ impl CertManager {
                 }
 
                 #[allow(clippy::manual_is_multiple_of)]
-                if tick_count % 12 == 0 {
+                if tick_count % 6 == 0 {
                     for v in &views {
                         if !v.meta.auto_renew || !v.meta.provider.starts_with("acme-") {
                             continue;
                         }
                         let needs_renew = match &v.info {
-                            Some(info) => info.days_remaining <= 30 || info.expired,
+                            Some(info) => cert_needs_renewal(info, Utc::now().timestamp()),
                             None => true,
                         };
                         if needs_renew {
@@ -637,10 +694,64 @@ fn resolve_requested_domain(raw: &str, info: Option<&CertInfo>) -> Result<String
 
 pub fn cert_dir_slug(domain: &str) -> String {
     if let Some(rest) = domain.strip_prefix("*.") {
-        format!("wildcard.{rest}")
+        format!("wildcard.{}", rest.replace(':', "_"))
     } else {
-        domain.to_string()
+        domain.replace(':', "_")
     }
+}
+
+pub fn is_ip_literal(s: &str) -> bool {
+    s.trim().parse::<std::net::IpAddr>().is_ok()
+}
+
+pub fn is_public_ip(s: &str) -> bool {
+    let Ok(ip) = s.trim().parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !(v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (seg0 & 0xffc0) != 0xfe80
+                && (seg0 & 0xfe00) != 0xfc00
+        }
+    }
+}
+
+/// Determine if an ACME certificate should be renewed now.
+/// - Short-lived certs (e.g. 6-day Let's Encrypt IP certificates, total lifetime <= 14 days):
+///   renew when <= 48 hours remain so they never hit rate limits on every check.
+/// - Standard 90-day certs: renew when <= 30 days remain.
+pub fn cert_needs_renewal(info: &CertInfo, now_ts: i64) -> bool {
+    if info.expired {
+        return true;
+    }
+    let total_secs = match (info.not_before, info.not_after) {
+        (Some(nb), Some(na)) => (na - nb).num_seconds().max(0),
+        _ => 90 * 86_400,
+    };
+    let remaining_secs = info
+        .not_after
+        .map(|na| na.timestamp() - now_ts)
+        .unwrap_or(info.days_remaining * 86_400);
+    let threshold_secs = if total_secs <= 14 * 86_400 {
+        48 * 3600
+    } else {
+        30 * 86_400
+    };
+    remaining_secs <= threshold_secs
 }
 
 pub fn resolve_apply_domain(cert: &CertView, prefix: &str) -> Result<String, String> {
@@ -698,6 +809,9 @@ pub fn sanitize_domain(raw: &str) -> Result<String, String> {
         || trimmed.contains('\0')
     {
         return Err("domain contains illegal path characters".into());
+    }
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(trimmed);
     }
     let body = trimmed.strip_prefix("*.").unwrap_or(&trimmed);
     if body.is_empty() {
@@ -838,5 +952,51 @@ mod tests {
         assert_eq!(found.meta.id, "example.com-2");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_ip_cert_validation_and_shortlived_renewal() {
+        assert!(is_ip_literal("129.225.129.85"));
+        assert!(is_public_ip("129.225.129.85"));
+        assert!(!is_public_ip("192.168.1.1"));
+        assert!(!is_public_ip("10.0.0.5"));
+        assert!(!is_public_ip("127.0.0.1"));
+        assert!(!is_public_ip("100.64.0.1"));
+        assert_eq!(sanitize_domain("129.225.129.85").unwrap(), "129.225.129.85");
+        assert_eq!(cert_dir_slug("2001:db8::1"), "2001_db8__1");
+
+        let now = Utc::now();
+        // Fresh 6-day IP cert (150h remaining): should NOT renew immediately
+        let fresh_ip_cert = CertInfo {
+            subject: "129.225.129.85".into(),
+            issuer: "Let's Encrypt".into(),
+            sans: vec!["129.225.129.85".into()],
+            not_before: Some(now - chrono::Duration::hours(10)),
+            not_after: Some(now + chrono::Duration::hours(150)),
+            days_remaining: 6,
+            is_self_signed: false,
+            expired: false,
+            is_wildcard: false,
+            wildcard_base: String::new(),
+        };
+        assert!(!cert_needs_renewal(&fresh_ip_cert, now.timestamp()));
+
+        // Short-lived IP cert with 36h remaining (<= 48h): SHOULD renew
+        let expiring_ip_cert = CertInfo {
+            not_before: Some(now - chrono::Duration::hours(124)),
+            not_after: Some(now + chrono::Duration::hours(36)),
+            days_remaining: 1,
+            ..fresh_ip_cert.clone()
+        };
+        assert!(cert_needs_renewal(&expiring_ip_cert, now.timestamp()));
+
+        // Standard 90-day cert with 25 days remaining (<= 30d): SHOULD renew
+        let expiring_domain_cert = CertInfo {
+            not_before: Some(now - chrono::Duration::days(65)),
+            not_after: Some(now + chrono::Duration::days(25)),
+            days_remaining: 25,
+            ..fresh_ip_cert
+        };
+        assert!(cert_needs_renewal(&expiring_domain_cert, now.timestamp()));
     }
 }

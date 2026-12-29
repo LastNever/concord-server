@@ -223,6 +223,7 @@ export interface ServerSettings {
   logLevel: string;
   ipv6: boolean;
   subEnabled: boolean;
+  subAllowHttp?: boolean;
   subToken: string;
   autoManageFirewall: boolean;
   autoUpdatePanel: boolean;

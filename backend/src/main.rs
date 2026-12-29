@@ -1,14 +1,18 @@
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use concord_serverd::auth::AuthManager;
 use concord_serverd::certs::CertManager;
 use concord_serverd::config::AppConfig;
 use concord_serverd::core::CoreManager;
-use concord_serverd::server::{build_router, AppState};
+use concord_serverd::server::{build_plain_http_fallback_router, build_router, AppState};
 use concord_serverd::store::Store;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tracing::{error, info, warn};
 
 const APP_VERSION: &str = match option_env!("APP_VERSION") {
@@ -248,7 +252,8 @@ async fn async_main(cfg: AppConfig) {
         panel_tls_paths: panel_tls_paths_shared.clone(),
         panel_tls_effective_mode: eff_mode.clone(),
     };
-    let app = build_router(app_state);
+    let app = build_router(app_state.clone());
+    let plain_app = build_plain_http_fallback_router(app_state);
 
     let scheme = if eff_mode != "off" { "https" } else { "http" };
     info!(
@@ -256,7 +261,6 @@ async fn async_main(cfg: AppConfig) {
         bind_addr, cfg.base_path, cfg.version, cfg.worker_threads, eff_mode
     );
 
-    let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
     let res: std::io::Result<()> = match panel_tls_config {
         Some(tls_config) => {
             // Hot-reload cert/key when files change (ACME renewal, 1Panel
@@ -304,11 +308,17 @@ async fn async_main(cfg: AppConfig) {
                     std::process::exit(1);
                 }
             };
-            axum_server::bind_rustls(addr, tls_config)
-                .serve(make_service)
+            let acceptor = DualTlsAcceptor {
+                tls: axum_server::tls_rustls::RustlsAcceptor::new(tls_config),
+                plain_app,
+            };
+            axum_server::bind(addr)
+                .acceptor(acceptor)
+                .serve(app.into_make_service())
                 .await
         }
         None => {
+            let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
             let listener = match TcpListener::bind(&bind_addr).await {
                 Ok(l) => l,
                 Err(e) => {
@@ -350,5 +360,101 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => info!("received SIGINT, shutting down gracefully..."),
         _ = terminate => info!("received SIGTERM, shutting down gracefully..."),
+    }
+}
+
+type RustlsStream = <axum_server::tls_rustls::RustlsAcceptor as axum_server::accept::Accept<
+    TcpStream,
+    axum::Router,
+>>::Stream;
+
+enum MaybeTlsStream {
+    Tls(Box<RustlsStream>),
+    Plain(TcpStream),
+}
+
+impl AsyncRead for MaybeTlsStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            MaybeTlsStream::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
+            MaybeTlsStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for MaybeTlsStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            MaybeTlsStream::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
+            MaybeTlsStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            MaybeTlsStream::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
+            MaybeTlsStream::Plain(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            MaybeTlsStream::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
+            MaybeTlsStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Same-port TLS + restricted HTTP fallback acceptor:
+/// - TLS connections (first byte 0x16) are served normally over HTTPS with live cert hot-reload.
+/// - Plain HTTP connections are routed to `plain_app`, which ONLY permits `/sub/{token}` when
+///   `subAllowHttp` is explicitly enabled and redirects/rejects everything else to HTTPS.
+#[derive(Clone)]
+struct DualTlsAcceptor {
+    tls: axum_server::tls_rustls::RustlsAcceptor,
+    plain_app: axum::Router,
+}
+
+impl axum_server::accept::Accept<TcpStream, axum::Router> for DualTlsAcceptor {
+    type Stream = MaybeTlsStream;
+    type Service = axum::Router;
+    type Future = Pin<
+        Box<dyn std::future::Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>,
+    >;
+
+    fn accept(&self, stream: TcpStream, service: axum::Router) -> Self::Future {
+        let tls = self.tls.clone();
+        let plain_app = self.plain_app.clone();
+        Box::pin(async move {
+            let peer = stream
+                .peer_addr()
+                .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
+            let mut first = [0u8; 1];
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.peek(&mut first))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connection peek timeout"))??;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "empty connection",
+                ));
+            }
+            if first[0] == 0x16 {
+                let svc = service.layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+                let (tls_stream, svc) = tls.accept(stream, svc).await?;
+                Ok((MaybeTlsStream::Tls(Box::new(tls_stream)), svc))
+            } else {
+                let svc = plain_app.layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+                Ok((MaybeTlsStream::Plain(stream), svc))
+            }
+        })
     }
 }

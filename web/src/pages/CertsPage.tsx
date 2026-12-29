@@ -30,7 +30,7 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
 
   // Add-certificate form states
   const [mode, setMode] = useState<
-    'local-sync' | 'acme-dns' | 'acme-http' | 'self-signed' | 'manual'
+    'local-sync' | 'acme-dns' | 'acme-http' | 'acme-ip' | 'self-signed' | 'manual'
   >('local-sync');
   const [domain, setDomain] = useState('');
   const [email, setEmail] = useState('');
@@ -128,11 +128,11 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
         }
         const res = await api.issueAcme({
           domain: cleanDomain,
-          mode,
+          mode: mode === 'acme-ip' ? 'acme-http' : mode,
           email: email.trim(),
-          dnsProvider: dnsProvider.trim(),
+          dnsProvider: mode === 'acme-dns' ? dnsProvider.trim() : '',
           dnsEnv,
-          ca,
+          ca: mode === 'acme-ip' ? 'letsencrypt' : ca,
           autoRenew: true,
         });
         createdId = res.cert.id || res.cert.domain;
@@ -358,7 +358,14 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
                 {certs.map((c) => {
                   const id = certKey(c);
                   const days = c.info?.daysRemaining ?? 0;
-                  const healthy = c.exists && c.info && !c.info.expired && days > 14;
+                  const totalDays =
+                    c.info?.notBefore && c.info?.notAfter
+                      ? (Date.parse(c.info.notAfter) - Date.parse(c.info.notBefore)) / 86400000
+                      : 90;
+                  const isShortLived = totalDays > 0 && totalDays <= 14;
+                  const healthy =
+                    c.exists && c.info && !c.info.expired && (isShortLived ? days >= 2 : days > 14);
+                  const warnSoon = isShortLived ? days < 2 : days <= 30;
                   const isSelected = id === selectedId;
                   const isApplied = id === appliedCertDomain && Boolean(appliedDomain);
                   const isLocal = c.provider === 'local-sync';
@@ -410,7 +417,7 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
                             className={`text-xs font-bold tabular-nums px-2.5 py-0.5 rounded-full shrink-0 ${
                               c.info.expired
                                 ? 'bg-rose-500/15 text-rose-500'
-                                : days <= 30
+                                : warnSoon
                                 ? 'bg-amber-500/15 text-amber-600'
                                 : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
                             }`}
@@ -574,7 +581,7 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
               <Plus className="w-4 h-4 text-[var(--accent)]" />
               {lang === 'zh' ? '添加证书来源' : 'Add Certificate Source'}
             </h2>
-            {(mode === 'acme-dns' || mode === 'acme-http') && (
+            {(mode === 'acme-dns' || mode === 'acme-http' || mode === 'acme-ip') && (
               <span
                 className={`text-xs px-2.5 py-1 rounded-full font-medium ${
                   acmeAvailable
@@ -597,6 +604,7 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
             {(
               [
                 ['local-sync', lang === 'zh' ? '本机已有目录（1Panel / Nginx）' : 'Local Host Directory'],
+                ['acme-ip', lang === 'zh' ? '纯 IP 免费证书 (Let’s Encrypt :80)' : 'Free IP Cert (Let’s Encrypt :80)'],
                 ['acme-dns', lang === 'zh' ? 'ACME DNS-01（自动续期）' : 'ACME DNS-01 (Auto-Renew)'],
                 ['acme-http', lang === 'zh' ? 'ACME HTTP-01 (:80 · 自动续期)' : 'ACME HTTP-01 (:80)'],
                 ['self-signed', lang === 'zh' ? 'ECDSA 自签证书' : 'Self-Signed ECDSA'],
@@ -605,7 +613,15 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
             ).map(([k, label]) => (
               <button
                 key={k}
-                onClick={() => setMode(k)}
+                onClick={() => {
+                  setMode(k);
+                  if (k === 'acme-ip' && !domain.trim()) {
+                    const host = window.location.hostname.replace(/^\[|\]$/g, '');
+                    if (/^(\d{1,3}\.){3}\d{1,3}$/.test(host) || host.includes(':')) {
+                      setDomain(host);
+                    }
+                  }
+                }}
                 className={`px-3 py-1.5 rounded-xl font-semibold transition ${
                   mode === k
                     ? 'bg-[var(--accent)] text-white'
@@ -617,10 +633,29 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
             ))}
           </div>
 
+          {mode === 'acme-ip' && (
+            <div className="cs-tonal p-3.5 text-xs text-[var(--text-secondary)] space-y-1">
+              <div className="font-semibold text-[var(--text-primary)]">
+                {lang === 'zh'
+                  ? '无域名免费正式 HTTPS（Let’s Encrypt shortlived IP 证书）'
+                  : 'Free Trusted HTTPS Without a Domain (Let’s Encrypt Short-Lived IP Cert)'}
+              </div>
+              <p>
+                {lang === 'zh'
+                  ? '直接为公网 IPv4 / IPv6 签发浏览器与代理客户端均信任的正式证书（有效期约 6 天，后台每 6 小时检查并在剩余 ≤48 小时自动续期热重载）。需要服务器 TCP 80 端口空闲且云安全组已放行 80。'
+                  : 'Issues a CA-trusted certificate directly for a public IPv4/IPv6 (~6-day validity, auto-renewed with 48h headroom and hot-reloaded). Requires TCP port 80 free and reachable from the Internet.'}
+              </p>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
             <label className="space-y-1">
               <span>
-                {mode === 'local-sync' || mode === 'manual'
+                {mode === 'acme-ip'
+                  ? lang === 'zh'
+                    ? '公网 IP 地址 (IPv4 / IPv6)'
+                    : 'Public IP Address (IPv4 / IPv6)'
+                  : mode === 'local-sync' || mode === 'manual'
                   ? lang === 'zh'
                     ? '证书标识 / 域名（可选，留空自动从证书识别；支持 *.example.com）'
                     : 'Certificate Domain (optional, auto-detected if blank; supports *.example.com)'
@@ -630,11 +665,23 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
               </span>
               <input
                 className="cs-input font-mono"
-                placeholder="example.com"
+                placeholder={mode === 'acme-ip' ? '129.225.129.85' : 'example.com'}
                 value={domain}
                 onChange={(e) => setDomain(e.target.value)}
               />
             </label>
+
+            {mode === 'acme-ip' && (
+              <label className="space-y-1">
+                <span>Email ({lang === 'zh' ? '可选' : 'Optional'})</span>
+                <input
+                  className="cs-input"
+                  placeholder="admin@example.com"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                />
+              </label>
+            )}
 
             {(mode === 'acme-http' || mode === 'acme-dns') && (
               <>

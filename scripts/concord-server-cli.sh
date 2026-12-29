@@ -89,6 +89,7 @@ Panel HTTPS / 面板 HTTPS（模式 A 自签 / B 已有证书 / C ACME / D 反�
   tls use-cert <id|domain>   Mode B: use a managed/existing cert / 模式 B：使用已有托管证书
   tls acme <domain> [--http | --dns <provider> --dns-env K=V ...]
                              Mode C: issue formal cert + auto-renew / 模式 C：ACME 申请并自动续期
+  tls ip [PUBLIC_IP]         Issue free Let's Encrypt short-lived IP cert (TCP :80) & apply / 免费签发纯 IP 正式证书并一键应用
   tls off                    Mode D: plain HTTP behind reverse proxy / 模式 D：明文 HTTP（反代模式）
   tls auto                   Auto: applied cert if any, else self-signed / 自动模式
 
@@ -211,6 +212,16 @@ PY
         clear_panel_tls_env
         api POST /api/certs/acme "$BODY" | emit || exit 1
         api POST "/api/certs/${DOMAIN}/apply" '{"panel":true}' | emit ;;
+      ip)
+        TARGET_IP="${1:-}"
+        if [[ -z "$TARGET_IP" ]]; then
+          TARGET_IP="$(curl -fsS --connect-timeout 5 https://api.ipify.org 2>/dev/null || true)"
+        fi
+        [[ -n "$TARGET_IP" ]] || { echo "usage / 用法: tls ip <PUBLIC_IP>" >&2; exit 2; }
+        BODY="$(python3 -c 'import json,sys; print(json.dumps({"domain":sys.argv[1],"mode":"acme-http","ca":"letsencrypt","autoRenew":True}))' "$TARGET_IP")"
+        clear_panel_tls_env
+        api POST /api/certs/acme "$BODY" | emit || exit 1
+        api POST "/api/certs/${TARGET_IP}/apply" '{"panel":true}' | emit ;;
       *) echo "unknown tls subcommand: $sub" >&2; usage >&2; exit 2 ;;
     esac
     ;;

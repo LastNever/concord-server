@@ -44,15 +44,44 @@ export function RoutingPage({ notify }: { notify: (msg: string, err?: boolean) =
   if (!settings) return null;
 
   const effectiveHost = (settings.appliedDomain || settings.publicHost || '').trim();
+  const formattedHost =
+    effectiveHost.includes(':') && !effectiveHost.startsWith('[')
+      ? `[${effectiveHost}]`
+      : effectiveHost;
+  const hostPort = formattedHost
+    ? `${formattedHost}${window.location.port ? `:${window.location.port}` : ''}`
+    : window.location.host;
+
+  const useHttpSub = Boolean(settings.subAllowHttp) && panelTlsMode !== 'off';
+  const subScheme = useHttpSub ? 'http:' : window.location.protocol;
   const baseOrigin =
-    effectiveHost && !effectiveHost.includes('://')
-      ? `${window.location.protocol}//${effectiveHost}${
-          window.location.port ? `:${window.location.port}` : ''
-        }`
-      : window.location.origin;
+    effectiveHost && effectiveHost.includes('://')
+      ? effectiveHost.replace(/\/+$/, '')
+      : `${subScheme}//${hostPort}`;
 
   const clashSubUrl = `${baseOrigin}${getBasePath()}/sub/${settings.subToken}`;
   const uriSubUrl = `${clashSubUrl}?format=uri`;
+
+  const toggleSubAllowHttp = async (enabled: boolean) => {
+    const next: ServerSettings = { ...settings, subAllowHttp: enabled };
+    setSettings(next);
+    try {
+      const res = await api.updateSettings(next);
+      setSettings(res.settings);
+      notify(
+        enabled
+          ? lang === 'zh'
+            ? '已开启 HTTP 订阅兜底（仅 /sub/ 放行 HTTP，面板登录仍强制 HTTPS）'
+            : 'Enabled HTTP subscription fallback (/sub/ only; panel stays HTTPS)'
+          : lang === 'zh'
+          ? '已关闭 HTTP 订阅，仅允许 HTTPS 拉取订阅'
+          : 'Disabled HTTP subscription; HTTPS only'
+      );
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Save failed', true);
+      await load();
+    }
+  };
 
   const save = async () => {
     setSaving(true);
@@ -157,8 +186,8 @@ export function RoutingPage({ notify }: { notify: (msg: string, err?: boolean) =
               </span>
             )}
           </h2>
-          <div className="flex items-center gap-3 text-xs">
-            <label className="inline-flex items-center gap-1.5 font-medium">
+          <div className="flex items-center gap-3 text-xs flex-wrap">
+            <label className="inline-flex items-center gap-1.5 font-medium cursor-pointer">
               <input
                 type="checkbox"
                 checked={settings.subEnabled}
@@ -166,6 +195,23 @@ export function RoutingPage({ notify }: { notify: (msg: string, err?: boolean) =
               />
               {lang === 'zh' ? '启用订阅接口' : 'Enable Endpoint'}
             </label>
+            {panelTlsMode !== 'off' && (
+              <label
+                className="inline-flex items-center gap-1.5 font-medium cursor-pointer"
+                title={
+                  lang === 'zh'
+                    ? '仅对 /sub/<token> 在同一端口放行 HTTP，面板与 API 仍强制 HTTPS'
+                    : 'Allow plain HTTP only for /sub/<token> on the same port; panel & API remain HTTPS'
+                }
+              >
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.subAllowHttp)}
+                  onChange={(e) => toggleSubAllowHttp(e.target.checked)}
+                />
+                {lang === 'zh' ? '允许 HTTP 订阅（无域名兜底）' : 'Allow HTTP Sub (Fallback)'}
+              </label>
+            )}
             <button
               onClick={rotateToken}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--bg-tonal)] hover:bg-[var(--bg-tonal-hover)] font-semibold"
@@ -176,7 +222,7 @@ export function RoutingPage({ notify }: { notify: (msg: string, err?: boolean) =
           </div>
         </div>
 
-        {panelTlsMode === 'self-signed' && (
+        {panelTlsMode === 'self-signed' && !settings.subAllowHttp && (
           <div className="cs-tonal border-l-4 border-l-amber-500 p-3.5 text-xs flex items-start gap-2.5">
             <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
             <div className="space-y-1">
@@ -187,8 +233,26 @@ export function RoutingPage({ notify }: { notify: (msg: string, err?: boolean) =
               </div>
               <p className="text-[var(--text-secondary)]">
                 {lang === 'zh'
-                  ? '无域名时可直接使用下方「下载 YAML 配置文件」或「复制全部节点链接」一键导入客户端；若有域名，在「证书与续期」绑定正式证书后即可在线拉取订阅。'
-                  : 'Without a domain, use "Download YAML Profile" or "Copy All Node URIs" below to import into your client. Bind a formal certificate on the Certificates page to enable online HTTPS subscriptions.'}
+                  ? '推荐做法：① 若 80 端口空闲，去「证书与续期」一键申请免费 Let’s Encrypt 纯 IP 正式证书（全加密在线订阅）；② 或直接点下方「下载 YAML 配置 / 复制全部节点链接」导入；③ 若 80 端口不可用又需在线拉取，可勾选右上角「允许 HTTP 订阅」。'
+                  : 'Options without a domain: (1) Issue a free Let’s Encrypt IP certificate on Certificates page if port 80 is open; (2) Use Download YAML / Copy All URIs below; (3) Enable "Allow HTTP Sub" above as a fallback.'}
+              </p>
+            </div>
+          </div>
+        )}
+
+        {useHttpSub && (
+          <div className="cs-tonal border-l-4 border-l-amber-500 p-3.5 text-xs flex items-start gap-2.5">
+            <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="font-semibold">
+                {lang === 'zh'
+                  ? '当前已启用 HTTP 订阅兜底（仅 /sub/ 放行，面板登录与管理 API 仍强制 HTTPS）'
+                  : 'HTTP Subscription Fallback Active (/sub/ only; panel login & API remain HTTPS)'}
+              </div>
+              <p className="text-[var(--text-secondary)]">
+                {lang === 'zh'
+                  ? '下方订阅链接已切换为 http://（与面板同端口，无需额外开端口）。注意：HTTP 拉取订阅时节点配置为明文传输，若 80 端口可用建议优先改用 Let’s Encrypt 纯 IP 正式证书并关闭此开关。'
+                  : 'Subscription URLs below use http:// on the same port. Note that node configs travel in cleartext during HTTP fetch; prefer a Let’s Encrypt IP cert or domain cert when port 80 is available.'}
               </p>
             </div>
           </div>

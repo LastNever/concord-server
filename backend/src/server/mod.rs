@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, Path, Query, State, WebSocketUpgrade};
-use axum::http::{header, HeaderMap, Request, StatusCode, Uri};
+use axum::http::{header, HeaderMap, Method, Request, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -136,6 +136,62 @@ pub fn build_router(state: AppState) -> Router {
             )
             .fallback(|| async { StatusCode::NOT_FOUND })
     }
+}
+
+/// Plain-HTTP fallback router used on the HTTPS listener port when a non-TLS client connects:
+/// - ONLY serves `GET /sub/{token}` (and `<base_path>/sub/{token}`) when `settings.sub_allow_http` is enabled.
+/// - Redirects browser GET requests to `https://...` (308) and rejects `/api/*` or non-GET with 426 so
+///   login credentials and admin API calls are NEVER accepted over plain HTTP.
+pub fn build_plain_http_fallback_router(state: AppState) -> Router {
+    let base_path = state.cfg.base_path.clone();
+    let mut r = Router::new()
+        .route("/sub/{token}", get(serve_subscription_over_http))
+        .fallback(plain_http_fallback_handler);
+    if !base_path.is_empty() {
+        let prefixed = format!("{base_path}/sub/{{token}}");
+        r = r.route(&prefixed, get(serve_subscription_over_http));
+    }
+    r.with_state(state)
+}
+
+async fn serve_subscription_over_http(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if !state.store.snapshot().settings.sub_allow_http {
+        return (
+            StatusCode::UPGRADE_REQUIRED,
+            "Plain HTTP subscription is disabled; use HTTPS or enable HTTP subscription fallback in panel settings.",
+        )
+            .into_response();
+    }
+    serve_subscription(State(state), Path(token), Query(q), headers).await
+}
+
+async fn plain_http_fallback_handler(
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if method == Method::GET && !uri.path().contains("/api/") {
+        if let Some(host) = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            let pq = uri.path_and_query().map(|x| x.as_str()).unwrap_or("/");
+            let target = format!("https://{host}{pq}");
+            if let Ok(hv) = axum::http::HeaderValue::from_str(&target) {
+                let mut resp = StatusCode::PERMANENT_REDIRECT.into_response();
+                resp.headers_mut().insert(header::LOCATION, hv);
+                return resp;
+            }
+        }
+    }
+    err_json(StatusCode::UPGRADE_REQUIRED, "HTTPS is required")
 }
 
 async fn auth_middleware(

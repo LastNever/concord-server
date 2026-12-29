@@ -151,6 +151,15 @@ export function DashboardPage({
             {core.lastError && (
               <p className="text-xs text-rose-500 mt-1.5 font-mono">{core.lastError}</p>
             )}
+            {core.lastCheck?.warnings && core.lastCheck.warnings.length > 0 && (
+              <div className="mt-1.5 space-y-0.5">
+                {core.lastCheck.warnings.map((w, idx) => (
+                  <p key={idx} className="text-xs text-amber-600 dark:text-amber-400 font-mono">
+                    {w.message}
+                  </p>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 

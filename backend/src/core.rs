@@ -237,30 +237,98 @@ impl CoreManager {
     }
 
     pub async fn start(self: &Arc<Self>) -> (Option<CheckResult>, Result<(), String>) {
-        let yaml = match synthesize_server_config(
-            &self.store.snapshot(),
-            &self.cfg.core_addr,
-            &self.internal_secret,
-        ) {
-            Ok(y) => y,
-            Err(e) => return (None, Err(e)),
-        };
+        let mut quarantine_warnings: Vec<CheckWarning> = Vec::new();
+        let max_attempts = self
+            .store
+            .snapshot()
+            .inbounds
+            .iter()
+            .filter(|i| i.enabled)
+            .count()
+            .saturating_add(1);
 
-        let check = match self.check_yaml(yaml.as_bytes()).await {
-            Ok(c) => c,
-            Err(e) => return (None, Err(e)),
+        let mut final_yaml = String::new();
+        let mut final_check: Option<CheckResult> = None;
+
+        for _ in 0..max_attempts {
+            let snap = self.store.snapshot();
+            let yaml = match synthesize_server_config(
+                &snap,
+                &self.cfg.core_addr,
+                &self.internal_secret,
+            ) {
+                Ok(y) => y,
+                Err(e) => return (None, Err(e)),
+            };
+
+            let mut check = match self.check_yaml(yaml.as_bytes()).await {
+                Ok(c) => c,
+                Err(e) => return (None, Err(e)),
+            };
+
+            if check.ok {
+                if !quarantine_warnings.is_empty() {
+                    check.warnings.extend(quarantine_warnings);
+                }
+                final_yaml = yaml;
+                final_check = Some(check);
+                break;
+            }
+
+            // Fault tolerance on cold boot/restart: if a specific inbound listener is rejected
+            // by concord -t (e.g. an unsupported protocol in the current core release or a broken
+            // cert reference), auto-disable just that inbound so all other healthy nodes still boot.
+            let offender = find_offending_inbound(&snap.inbounds, &check.error);
+            if let Some((offender_id, offender_name, offender_proto)) = offender {
+                let err_detail = check.error.clone();
+                let disabled = self
+                    .store
+                    .update(|d| {
+                        if let Some(slot) = d.inbounds.iter_mut().find(|i| i.id == offender_id && i.enabled) {
+                            slot.enabled = false;
+                            slot.updated_at = Utc::now();
+                            return Ok(true);
+                        }
+                        Ok(false)
+                    })
+                    .unwrap_or(false);
+
+                if disabled {
+                    let msg = format!(
+                        "Auto-disabled incompatible inbound '{offender_name}' ({offender_proto}): {err_detail}"
+                    );
+                    warn!("{msg}");
+                    self.push_log(format!("[panel] {msg}"));
+                    quarantine_warnings.push(CheckWarning {
+                        level: "warning".into(),
+                        code: "inbound_auto_disabled".into(),
+                        path: offender_name,
+                        message: msg,
+                    });
+                    continue;
+                }
+            }
+
+            let mut rt = self.runtime.write().unwrap();
+            rt.last_check = Some(check.clone());
+            rt.last_error = check.error.clone();
+            return (Some(check.clone()), Err(check.error));
+        }
+
+        let Some(check) = final_check else {
+            let err = "unable to validate server config after quarantining incompatible inbounds".to_string();
+            let mut rt = self.runtime.write().unwrap();
+            rt.last_error = err.clone();
+            return (None, Err(err));
         };
 
         {
             let mut rt = self.runtime.write().unwrap();
             rt.last_check = Some(check.clone());
-            if !check.ok {
-                rt.last_error = check.error.clone();
-                return (Some(check.clone()), Err(check.error));
-            }
+            rt.last_error.clear();
         }
 
-        if let Err(e) = write_config_atomic(&self.active_cfg_path, yaml.as_bytes()) {
+        if let Err(e) = write_config_atomic(&self.active_cfg_path, final_yaml.as_bytes()) {
             return (Some(check), Err(e));
         }
 
@@ -667,4 +735,100 @@ pub fn read_proc_rss_bytes(pid: u32) -> u64 {
     }
     let _ = pid;
     0
+}
+
+/// Extract a 0-based listener index from concord `-t` errors such as:
+/// - `listener 5: unsupport proxy type: naive`
+/// - `listeners[5]: ...`
+fn parse_failing_listener_index(err: &str) -> Option<usize> {
+    let lower = err.to_ascii_lowercase();
+    for prefix in ["listener ", "listeners["] {
+        if let Some(pos) = lower.find(prefix) {
+            let rest = &lower[pos + prefix.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                if let Ok(idx) = digits.parse::<usize>() {
+                    return Some(idx);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract an unsupported proxy type from concord `-t` errors such as:
+/// - `unsupport proxy type: naive`
+/// - `unsupported proxy type: naive`
+fn parse_unsupported_proxy_type(err: &str) -> Option<String> {
+    let lower = err.to_ascii_lowercase();
+    for marker in ["unsupport proxy type:", "unsupported proxy type:"] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = lower[pos + marker.len()..].trim();
+            let token: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .collect();
+            if !token.is_empty() {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
+fn find_offending_inbound(
+    inbounds: &[crate::store::Inbound],
+    err: &str,
+) -> Option<(String, String, String)> {
+    if let Some(idx) = parse_failing_listener_index(err) {
+        if let Some(inb) = inbounds.iter().filter(|i| i.enabled).nth(idx) {
+            return Some((
+                inb.id.clone(),
+                inb.name.clone(),
+                inb.protocol.as_str().to_string(),
+            ));
+        }
+    }
+    if let Some(proto) = parse_unsupported_proxy_type(err) {
+        if let Some(inb) = inbounds
+            .iter()
+            .find(|i| i.enabled && i.protocol.as_str() == proto)
+        {
+            return Some((
+                inb.id.clone(),
+                inb.name.clone(),
+                inb.protocol.as_str().to_string(),
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_failing_listener_index_and_proto() {
+        assert_eq!(
+            parse_failing_listener_index("listener 5: unsupport proxy type: naive"),
+            Some(5)
+        );
+        assert_eq!(
+            parse_failing_listener_index("yaml: unmarshal errors: listeners[2]: bad field"),
+            Some(2)
+        );
+        assert_eq!(
+            parse_failing_listener_index("general config error"),
+            None
+        );
+        assert_eq!(
+            parse_unsupported_proxy_type("listener 5: unsupport proxy type: naive"),
+            Some("naive".to_string())
+        );
+        assert_eq!(
+            parse_unsupported_proxy_type("unsupported proxy type: hysteria2"),
+            Some("hysteria2".to_string())
+        );
+    }
 }

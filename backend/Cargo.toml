@@ -1,6 +1,6 @@
 [package]
 name = "concord-serverd"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Ultra-lightweight Rust server panel and control plane for Concord"

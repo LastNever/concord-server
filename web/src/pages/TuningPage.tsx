@@ -25,11 +25,28 @@ export function TuningPage({ notify }: { notify: (msg: string, err?: boolean) =>
     load();
   }, []);
 
-  const handleBbr = async () => {
+  const handleEnableBbr = async () => {
     setBusy(true);
     try {
       await api.applyBbr();
-      notify(lang === 'zh' ? 'BBR + FQ + QUIC 内核优化已生效' : 'BBR + FQ + QUIC tuning applied');
+      notify(lang === 'zh' ? 'BBR + FQ + QUIC 内核优化已开启' : 'BBR + FQ + QUIC tuning enabled');
+      await load();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Failed', true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDisableBbr = async () => {
+    setBusy(true);
+    try {
+      const res = await api.disableBbr();
+      notify(
+        lang === 'zh'
+          ? `BBR 已停止（当前拥塞控制：${res.tuning.congestionControl}）`
+          : `BBR disabled (congestion control: ${res.tuning.congestionControl})`
+      );
       await load();
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Failed', true);
@@ -70,9 +87,25 @@ export function TuningPage({ notify }: { notify: (msg: string, err?: boolean) =>
       <div className="cs-card p-5 space-y-4">
         <div className="flex items-center justify-between flex-wrap gap-3">
           <div>
-            <h2 className="text-sm font-bold flex items-center gap-2">
+            <h2 className="text-sm font-bold flex items-center gap-2 flex-wrap">
               <Gauge className="w-4 h-4 text-emerald-500" />
               {lang === 'zh' ? 'BBR 加速与 QUIC UDP 缓冲区调优' : 'BBR & QUIC UDP Buffer Tuning'}
+              {tuning && (
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                    tuning.bbrEnabled
+                      ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                      : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      tuning.bbrEnabled ? 'bg-emerald-500' : 'bg-amber-500'
+                    }`}
+                  />
+                  {tuning.bbrEnabled ? t('bbrOptimal') : t('bbrNotEnabled')}
+                </span>
+              )}
             </h2>
             <p className="text-xs text-[var(--text-muted)] mt-1">
               {lang === 'zh'
@@ -80,13 +113,23 @@ export function TuningPage({ notify }: { notify: (msg: string, err?: boolean) =>
                 : 'Enables TCP BBR, fq qdisc, and memory-scaled QUIC UDP buffer sizes.'}
             </p>
           </div>
-          <button
-            disabled={busy || !tuning?.canModifySysctl}
-            onClick={handleBbr}
-            className="px-4 py-2 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white transition"
-          >
-            {busy ? '...' : t('applyBbr')}
-          </button>
+          {tuning?.bbrEnabled ? (
+            <button
+              disabled={busy || !tuning.canModifySysctl}
+              onClick={handleDisableBbr}
+              className="px-4 py-2 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white transition"
+            >
+              {busy ? '...' : lang === 'zh' ? '停止 BBR 加速' : 'Disable BBR'}
+            </button>
+          ) : (
+            <button
+              disabled={busy || !tuning?.canModifySysctl}
+              onClick={handleEnableBbr}
+              className="px-4 py-2 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white transition"
+            >
+              {busy ? '...' : t('applyBbr')}
+            </button>
+          )}
         </div>
 
         {tuning && (

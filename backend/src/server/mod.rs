@@ -30,7 +30,8 @@ use crate::synth::{
 };
 use crate::sysinfo::{
     apply_bbr_and_quic_tuning, apply_port_hopping_rules, build_firewall_guide, collect_metrics,
-    detect_global_ipv6_addresses, sync_inbound_firewall, FirewallActionResult,
+    detect_global_ipv6_addresses, disable_bbr_and_quic_tuning, sync_inbound_firewall,
+    FirewallActionResult,
 };
 use crate::updater::{
     check_panel_update, check_upstream_update, upgrade_core, upgrade_panel, CoreUpgradeRequest,
@@ -78,7 +79,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/certs/{domain}/renew", post(renew_cert))
         .route("/api/certs/{domain}", delete(delete_cert))
         .route("/api/system/metrics", get(get_metrics))
-        .route("/api/system/bbr", post(apply_bbr))
+        .route("/api/system/bbr", post(apply_bbr).delete(disable_bbr))
         .route("/api/system/firewall", get(get_firewall))
         .route("/api/system/port-hopping", post(apply_port_hopping))
         .route("/api/settings", get(get_settings).put(update_settings))
@@ -741,6 +742,13 @@ async fn get_metrics() -> impl IntoResponse {
 
 async fn apply_bbr() -> Response {
     match apply_bbr_and_quic_tuning() {
+        Ok(tuning) => Json(serde_json::json!({ "ok": true, "tuning": tuning })).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+async fn disable_bbr() -> Response {
+    match disable_bbr_and_quic_tuning() {
         Ok(tuning) => Json(serde_json::json!({ "ok": true, "tuning": tuning })).into_response(),
         Err(e) => err_json(StatusCode::BAD_REQUEST, &e),
     }

@@ -206,6 +206,7 @@ export const api = {
     req<{ ok: boolean }>(`/api/certs/${encodeURIComponent(domain)}`, { method: 'DELETE' }),
 
   applyBbr: () => req<{ ok: boolean; tuning: KernelTuningStatus }>('/api/system/bbr', { method: 'POST' }),
+  disableBbr: () => req<{ ok: boolean; tuning: KernelTuningStatus }>('/api/system/bbr', { method: 'DELETE' }),
   firewall: () => req<FirewallGuide>('/api/system/firewall'),
   applyPortHopping: () =>
     req<{ ok: boolean; applied: string[] }>('/api/system/port-hopping', { method: 'POST' }),

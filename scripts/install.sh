@@ -54,40 +54,39 @@ die()   { error "$*"; exit 1; }
 
 usage() {
   cat <<'EOF'
-Usage: install.sh [OPTIONS]
+Usage / 用法: install.sh [OPTIONS]
 
 Install or upgrade concord-server natively on Linux (systemd).
-Ships a static Rust control plane + Concord Rust core (musl + jemalloc low-RSS)
-with a self-contained musl runtime so it works on Debian 11/12/13, Ubuntu 20-24,
-Alpine, Rocky, and AlmaLinux without glibc version conflicts.
+在 Linux 上原生安装或升级 concord-server（systemd，零 Docker，适配 512MB 小内存 VPS）。
 
-Options:
-  --port <PORT>          Panel HTTP port (default: 2053)
-  --bind <IP>            Panel bind address (default: 0.0.0.0; use 127.0.0.1 for SSH-tunnel-only)
-  --path <PATH>          Secret panel URL prefix (e.g. /my-panel; auto-generated if omitted on fresh install)
-  --no-path              Serve panel at root path /
-  --secret <SECRET>      Panel login secret (auto-generated high-entropy password if omitted)
-  --data-dir <DIR>       Persistent data directory (default: /var/lib/concord-server)
-  --bbr                  Enable BBR + FQ + QUIC UDP buffer sysctl tuning (enabled by default)
-  --no-bbr               Skip BBR + QUIC sysctl tuning
-  --swap                 Create a 512MB swapfile if host RAM <= 1GB and swap is 0
-  --tls <MODE>           Panel native HTTPS: self-signed (default on fresh install),
-                         file (use --tls-cert/--tls-key), cert (managed cert by --tls-domain, hot-reloaded on renewal/sync), or off (plain HTTP behind
-                         a reverse proxy). No reverse proxy needed for HTTPS.
-  --tls-domain <DOMAIN>  Domain for the panel self-signed cert (optional; IP/localhost ok)
-  --tls-cert <PATH>      Panel TLS certificate PEM (with --tls file)
-  --tls-key <PATH>       Panel TLS private key PEM (with --tls file)
-  --acme                 Install lightweight acme.sh for Let's Encrypt / ZeroSSL auto-renewal
-  --protocols <LIST>     Pre-create inbounds (comma-separated: vless/reality,hysteria2/hy2,tuic/tu5,anytls/antls,trojan,shadowsocks/ss2022,naive/naiveproxy or none;
+Options / 参数:
+  --port <PORT>          Panel port (default: 2053; auto-falls back to a random free port if occupied on fresh install)
+                         面板端口（默认 2053；首次安装若被占用自动回退为随机空闲端口）
+  --bind <IP>            Panel bind address (default: 0.0.0.0; use 127.0.0.1 for SSH-tunnel/reverse-proxy only)
+                         面板监听地址（默认 0.0.0.0；仅反代或 SSH 隧道请用 127.0.0.1）
+  --path <PATH>          Secret panel URL prefix (auto-generated on fresh install) / 面板隐藏路径（首次自动生成）
+  --no-path              Serve panel at root path / 使用根路径 /
+  --secret <SECRET>      Panel login secret (auto-generated if omitted) / 面板登录密码（留空自动生成）
+  --data-dir <DIR>       Persistent data directory (default: /var/lib/concord-server) / 数据目录
+  --bbr                  Enable BBR + FQ + QUIC UDP buffer tuning (enabled by default) / 开启 BBR + QUIC 调优（默认开启）
+  --no-bbr               Skip BBR + QUIC sysctl tuning / 跳过 BBR 调优
+  --swap                 Create a 512MB swapfile if host RAM <= 1GB and swap is 0 / 无 Swap 时自动补 512MB Swap
+  --tls <MODE>           Panel native HTTPS: self-signed (default), file, cert, or off / 面板 HTTPS 模式
+  --tls-domain <DOMAIN>  Domain for panel TLS cert / 面板 TLS 证书域名
+  --tls-cert <PATH>      Panel TLS certificate PEM (with --tls file) / 面板证书路径
+  --tls-key <PATH>       Panel TLS private key PEM (with --tls file) / 面板私钥路径
+  --acme                 Install lightweight acme.sh for auto-renewal / 安装轻量 acme.sh 用于证书自动续期
+  --protocols <LIST>     Pre-create inbounds (vless/reality,hysteria2/hy2,tuic/tu5,anytls/antls,trojan,shadowsocks/ss2022,naive/naiveproxy or none;
                          fresh install defaults to: vless,hysteria2,tuic,anytls,shadowsocks,naive)
-  --enable-ipv6          Also create a paired IPv6 inbound for each selected protocol
-  --no-ipv6              Create IPv4 inbounds only
-  --non-interactive      Accepted for compatibility (installer is always non-interactive)
-  --version <TAG>        Release tag to install (default: latest)
-  --proxy <URL>          HTTP/HTTPS/SOCKS5 proxy for curl
-  --mirror <URL>         Optional GitHub download mirror prefix
-  --no-start             Install binaries and service unit without starting
-  -h, --help             Show this help message
+                         预创建节点协议（首次安装默认创建上述 6 个节点，传 none 跳过）
+  --enable-ipv6          Also create a paired IPv6 inbound for each selected protocol / 同时创建配对 IPv6 节点
+  --no-ipv6              Create IPv4 inbounds only / 仅创建 IPv4 节点
+  --non-interactive      Accepted for compatibility (always non-interactive) / 兼容参数（始终非交互）
+  --version <TAG>        Release tag to install (default: latest) / 指定安装版本
+  --proxy <URL>          HTTP/HTTPS/SOCKS5 proxy for curl / 下载代理
+  --mirror <URL>         Optional GitHub download mirror prefix / GitHub 镜像前缀
+  --no-start             Install binaries and service unit without starting / 仅安装不启动
+  -h, --help             Show this help message / 显示帮助信息
 EOF
 }
 
@@ -240,13 +239,47 @@ rand_str() {
   tr -dc 'A-Za-z0-9' </dev/urandom | head -c "$n" || true
 }
 
+host_port_in_use() {
+  local p="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -H -tuln 2>/dev/null | awk '{print $5}' | grep -Eq "[:.]${p}$" && return 0
+  fi
+  return 1
+}
+
+pick_free_panel_port() {
+  local preferred="${1:-2053}"
+  if ! host_port_in_use "$preferred"; then
+    echo "$preferred"
+    return 0
+  fi
+  local cand
+  for _ in $(seq 1 80); do
+    cand=$((20000 + (RANDOM % 30000)))
+    if ! host_port_in_use "$cand"; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  echo "22053"
+}
+
 EXISTING_PORT="$(read_env_key CONCORD_SERVER_PORT)"
 EXISTING_BIND="$(read_env_key CONCORD_SERVER_BIND)"
 EXISTING_PATH="$(read_env_key CONCORD_SERVER_PATH)"
 EXISTING_DIR="$(read_env_key CONCORD_DATA_DIR)"
 EXISTING_TLS="$(read_env_key CONCORD_PANEL_TLS)"
 
-[[ "$PORT_EXPLICIT" -eq 0 ]] && WEB_PORT="${EXISTING_PORT:-2053}"
+if [[ "$PORT_EXPLICIT" -eq 0 ]]; then
+  if [[ "$IS_UPGRADE" -eq 1 && -n "$EXISTING_PORT" ]]; then
+    WEB_PORT="$EXISTING_PORT"
+  else
+    WEB_PORT="$(pick_free_panel_port 2053)"
+    if [[ "$WEB_PORT" != "2053" ]]; then
+      warn "Default panel port 2053 is occupied; auto-selected free port ${WEB_PORT} / 默认端口 2053 已被占用，已自动切换为空闲端口 ${WEB_PORT}"
+    fi
+  fi
+fi
 [[ "$BIND_EXPLICIT" -eq 0 ]] && BIND_HOST="${EXISTING_BIND:-0.0.0.0}"
 [[ "$DATA_DIR_EXPLICIT" -eq 0 ]] && DATA_DIR="${EXISTING_DIR:-/var/lib/concord-server}"
 # Only persist CONCORD_PANEL_TLS in env when explicitly requested via --tls or pre-set env.
@@ -611,56 +644,69 @@ if [[ "$NO_START" -eq 0 && "$HAS_SYSTEMD" -eq 1 ]] && systemctl is-active --quie
         esac
 
         if [[ -n "$PAYLOAD" ]]; then
-          if curl -kfsS -X POST "${API_BASE}/api/inbounds${ALSO_V6_QS}" \
+          RESP=""
+          if RESP="$(curl -kfsS -X POST "${API_BASE}/api/inbounds${ALSO_V6_QS}" \
             -H "Authorization: Bearer ${SECRET_DISPLAY}" \
             -H "Content-Type: application/json" \
-            -d "$PAYLOAD" >/dev/null 2>&1; then
-            if [[ "$INIT_IPV6" == "1" ]]; then
-              CREATED_NODES+=("${proto} (IPv4 :${PORT} + IPv6 paired)")
-              USED_PORTS+=("$((PORT + 1))")
+            -d "$PAYLOAD" 2>/dev/null)"; then
+            if [[ "$RESP" == *'"reloaded":false'* ]]; then
+              INB_ID="$(json_field "$RESP" id)"
+              if [[ -n "$INB_ID" ]]; then
+                curl -kfsS -X POST "${API_BASE}/api/inbounds/${INB_ID}/toggle" \
+                  -H "Authorization: Bearer ${SECRET_DISPLAY}" >/dev/null 2>&1 || true
+              fi
+              CREATED_NODES+=("${proto} (disabled/已停用 :${PORT})")
+              warn "${proto} is not supported by the current concord-core release yet (created disabled so other nodes stay healthy; enable after core upgrade) / 当前 concord 核心版本暂未发布 ${proto} 入站支持，已设为停用以免影响其他节点，上游发版后在面板更新核心并启用即可。"
             else
-              CREATED_NODES+=("${proto} (IPv4 :${PORT})")
+              if [[ "$INIT_IPV6" == "1" ]]; then
+                CREATED_NODES+=("${proto} (IPv4 :${PORT} + IPv6)")
+                USED_PORTS+=("$((PORT + 1))")
+              else
+                CREATED_NODES+=("${proto} (IPv4 :${PORT})")
+              fi
+              ok "Created ${proto} inbound (port ${PORT}) / 已创建 ${proto} 节点（端口 ${PORT}）。"
             fi
-            ok "Created ${proto} inbound (port ${PORT})."
           else
-            warn "Failed to create initial ${proto} inbound; you can add it later in the Web UI."
+            warn "Failed to create initial ${proto} inbound; you can add it later in the Web UI / 创建 ${proto} 节点失败，可稍后在面板添加。"
           fi
         fi
       done
     elif [[ "$SKIP_DEFAULT_PROVISION" -eq 0 ]]; then
-      warn "Skipping initial inbound creation (panel API not ready or secret unavailable)."
+      warn "Skipping initial inbound creation (panel API not ready or secret unavailable) / 跳过默认节点初始化（面板 API 未就绪或密钥不可读）。"
     fi
   fi
 fi
 
 echo ""
 echo "========================================================================="
-ok "Concord Server installation complete!"
+ok "Concord Server installation complete! / Concord Server 安装完成！"
 PANEL_SCHEME="http"; [[ "$PANEL_TLS" != "off" ]] && PANEL_SCHEME="https"
-echo "  Panel URL   : ${PANEL_SCHEME}://${PUBLIC_IP}:${WEB_PORT}${BASE_PATH}/"
-[[ "$PANEL_TLS" == "self-signed" ]] && echo "  TLS Note    : Self-signed HTTPS (Mode A). Always open via the pure IP URL above (NOT a domain with HSTS), accept the browser warning once, or upgrade to a formal cert via 'concord-server tls acme <domain>'."
+echo "  Panel URL / 面板地址   : ${PANEL_SCHEME}://${PUBLIC_IP}:${WEB_PORT}${BASE_PATH}/"
+[[ "$PANEL_TLS" == "self-signed" ]] && echo "  TLS Note  / 证书提示   : Self-signed HTTPS (Mode A) — open via the pure IP URL above (NOT a domain with HSTS) and accept the browser warning once / 当前为自签 HTTPS（模式 A），请直接用上方纯 IP 打开（不要用开了 HSTS 的域名），浏览器点“高级→继续前往”即可。"
 if [[ "$BIND_HOST" == "127.0.0.1" ]]; then
-  echo "  SSH Tunnel  : ssh -N -L ${WEB_PORT}:127.0.0.1:${WEB_PORT} root@${PUBLIC_IP}"
+  echo "  SSH Tunnel / SSH 隧道  : ssh -N -L ${WEB_PORT}:127.0.0.1:${WEB_PORT} root@${PUBLIC_IP}"
 else
-  [[ -n "$PANEL_FW_MSG" ]] && echo "  Firewall    : Opened ${PANEL_FW_MSG} automatically"
-  echo "  Cloud Note  : If using Oracle OCI / AWS / Aliyun / Tencent Cloud, also allow TCP ${WEB_PORT} (and any node ports) in your cloud Security List / Security Group."
+  [[ -n "$PANEL_FW_MSG" ]] && echo "  Firewall  / 本机防火墙 : Opened ${PANEL_FW_MSG} automatically / 已自动放行"
+  echo "  Cloud Note / 云防火墙  : On Oracle OCI / AWS / Aliyun / Tencent Cloud, also allow TCP ${WEB_PORT} and node ports in Security List / 如用甲骨文/阿里云/腾讯云/AWS，请在云安全组同步放行端口。"
 fi
-echo "  Panel Secret: ${SECRET_DISPLAY}"
+echo "  Secret    / 登录密码   : ${SECRET_DISPLAY}"
 if [[ "${#CREATED_NODES[@]}" -gt 0 ]]; then
-  echo "  Init Nodes  : ${CREATED_NODES[*]}"
+  echo "  Init Nodes / 初始节点  : ${CREATED_NODES[*]}"
 fi
-echo "  Config Env  : ${ENV_FILE}"
-echo "  Data Dir    : ${DATA_DIR}"
-echo "  CLI Helper  : concord-server help   (tls / cert / inbound / doctor, --json for scripts & AI)"
+echo "  Config Env / 配置文件  : ${ENV_FILE}"
+echo "  Data Dir   / 数据目录  : ${DATA_DIR}"
+echo "  CLI Helper / 命令行    : concord-server help   (tls / cert / inbound / bbr / doctor, supports --json)"
 echo ""
-echo "  Next steps:"
-echo "    1) Open the pure-IP Panel URL above and log in with the Panel Secret."
-echo "       Self-signed HTTPS shows a browser warning once — click Advanced -> Proceed (avoid using a domain with HSTS until a formal cert is bound)."
-echo "    2) Add nodes in the Web panel, or:  concord-server inbound list"
-echo "    3) Have a domain? Upgrade to a formal cert anytime, no reinstall:"
-echo "         concord-server tls acme your.domain.com          # new cert, auto-renew (HTTP-01)"
+echo "  Next steps / 下一步指引:"
+echo "    1) Open the pure-IP Panel URL above and log in with the Secret."
+echo "       用上方纯 IP 链接打开面板并输入登录密码登录（自签证书首次点“继续前往”）。"
+echo "    2) Manage nodes in Web UI, or run:  concord-server inbound list"
+echo "       在面板管理节点、下载 YAML/复制节点链接，或执行 concord-server inbound list。"
+echo "    3) Have a domain? Upgrade to a formal cert anytime (no reinstall):"
+echo "       有域名？随时无缝升级正式证书（无需重装）："
+echo "         concord-server tls acme your.domain.com          # HTTP-01 new cert + auto-renew / 新签发并自动续期"
 echo "         concord-server cert link your.domain.com --cert /path/fullchain.pem --key /path/privkey.pem"
-echo "         concord-server cert apply your.domain.com        # apply to nodes + panel HTTPS"
-echo "    4) Behind a reverse proxy instead?  concord-server tls off"
-echo "    5) Health check anytime:            concord-server doctor"
+echo "         concord-server cert apply your.domain.com        # apply to nodes + panel HTTPS / 一键应用到节点与面板"
+echo "    4) Behind a reverse proxy? / 走反代？  concord-server tls off"
+echo "    5) Health check / 自检状态：           concord-server doctor"
 echo "========================================================================="

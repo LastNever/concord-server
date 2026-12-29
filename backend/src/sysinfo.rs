@@ -283,6 +283,65 @@ net.ipv4.udp_wmem_min = 16384\n"
     Ok(read_kernel_tuning())
 }
 
+/// Disable BBR + custom QUIC sysctl overrides and restore Linux default congestion control (cubic/reno).
+pub fn disable_bbr_and_quic_tuning() -> Result<KernelTuningStatus, String> {
+    if !cfg!(target_os = "linux") {
+        return Err("Kernel BBR/sysctl tuning is only available on Linux hosts.".into());
+    }
+    if !is_root_user() {
+        return Err("Root privileges are required to modify kernel sysctl settings.".into());
+    }
+
+    let _ = fs::remove_file("/etc/sysctl.d/99-concord-server.conf");
+    let _ = fs::remove_file("/etc/modules-load.d/99-concord-bbr.conf");
+
+    let current = read_kernel_tuning();
+    let fallback_cc = if current.available_congestion.iter().any(|c| c == "cubic") {
+        "cubic".to_string()
+    } else if current.available_congestion.iter().any(|c| c == "reno") {
+        "reno".to_string()
+    } else {
+        current
+            .available_congestion
+            .into_iter()
+            .find(|c| !c.starts_with("bbr"))
+            .unwrap_or_else(|| "cubic".to_string())
+    };
+
+    let out = Command::new("sysctl")
+        .arg("-w")
+        .arg(format!("net.ipv4.tcp_congestion_control={fallback_cc}"))
+        .output()
+        .map_err(|e| format!("run sysctl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "failed to switch congestion control to {fallback_cc}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    // Restore standard qdisc and default socket buffer limits (best effort)
+    let qdisc_ok = Command::new("sysctl")
+        .args(["-w", "net.core.default_qdisc=fq_codel"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !qdisc_ok {
+        let _ = Command::new("sysctl")
+            .args(["-w", "net.core.default_qdisc=pfifo_fast"])
+            .output();
+    }
+    for kv in [
+        "net.core.rmem_max=212992",
+        "net.core.wmem_max=212992",
+        "net.core.rmem_default=212992",
+        "net.core.wmem_default=212992",
+    ] {
+        let _ = Command::new("sysctl").args(["-w", kv]).output();
+    }
+
+    Ok(read_kernel_tuning())
+}
+
 pub fn build_firewall_guide(inbounds: &[Inbound], web_port: u16, bind_host: &str) -> FirewallGuide {
     let mut ports = Vec::new();
     let mut ufw_commands = Vec::new();

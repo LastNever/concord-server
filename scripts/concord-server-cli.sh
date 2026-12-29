@@ -72,46 +72,46 @@ emit() {
 
 usage() {
   cat <<'EOF'
-Concord Server CLI — manage everything without reinstalling.
-Most commands accept --json (stable fields, for scripts/AI).
+Concord Server CLI — manage everything without reinstalling / 无需重装管理面板、证书与节点
+Most commands accept --json (stable fields, for scripts & AI) / 多数命令支持 --json 输出
 
-Service:
+Service / 服务管理:
   status | start | stop | restart | logs
-  info [--json]              Panel URL, TLS mode, cert expiry, node count
-  doctor [--json]            Self-check: service, panel, core, certs, ports
-  reset-secret [SECRET]      Rotate panel password
-  upgrade | upgrade-core [TAG]
-  uninstall [--purge]
+  info [--json]              Panel URL, TLS mode, cert expiry, node count / 查看面板地址、TLS 模式、证书与节点信息
+  doctor [--json]            Self-check: service, panel, core, certs, ports / 一键自检服务、面板与核心状态
+  reset-secret [SECRET]      Rotate panel login password / 重置面板登录密码
+  upgrade | upgrade-core [TAG]  Upgrade panel or Concord core / 升级面板或 Concord 核心
+  uninstall [--purge]        Uninstall (--purge deletes all data) / 卸载（--purge 同时清空数据）
 
-Panel HTTPS (modes: A self-signed / B existing cert / C ACME / D reverse-proxy):
-  tls status [--json]
-  tls self-signed            Mode A: self-signed (no domain needed)
-  tls use-cert <domain>      Mode B: use a managed/existing certificate
+Panel HTTPS / 面板 HTTPS（模式 A 自签 / B 已有证书 / C ACME / D 反代）:
+  tls status [--json]        Show current panel TLS mode & cert / 查看面板当前 HTTPS 模式与证书
+  tls self-signed            Mode A: self-signed (access via IP) / 模式 A：自签证书（纯 IP 访问）
+  tls use-cert <id|domain>   Mode B: use a managed/existing cert / 模式 B：使用已有托管证书
   tls acme <domain> [--http | --dns <provider> --dns-env K=V ...]
-                             Mode C: new cert + auto-renew (default HTTP-01)
-  tls off                    Mode D: plain HTTP behind a reverse proxy
-  tls auto                   Auto: applied cert if any, else self-signed
+                             Mode C: issue formal cert + auto-renew / 模式 C：ACME 申请并自动续期
+  tls off                    Mode D: plain HTTP behind reverse proxy / 模式 D：明文 HTTP（反代模式）
+  tls auto                   Auto: applied cert if any, else self-signed / 自动模式
 
-Certificates:
-  cert list [--json]
+Certificates / 证书管理:
+  cert list [--json]         List all managed certificates / 查看所有已有证书
   cert link <domain> --cert /path/fullchain.pem --key /path/privkey.pem
-                             Link existing cert (e.g. 1Panel), auto-syncs
-  cert self-signed <domain>
-  cert apply <domain> [--prefix sub] [--no-panel]
-                             One-click apply to nodes (+ panel HTTPS)
-  cert unapply
-  cert renew <domain>
-  cert delete <domain>
+                             Link existing host cert (e.g. 1Panel, auto-sync) / 关联本机已有证书（自动同步）
+  cert self-signed <domain>  Generate a self-signed cert / 生成自签证书
+  cert apply <id|domain> [--prefix sub] [--no-panel]
+                             One-click apply to nodes (+ panel HTTPS) / 一键应用到节点（并联动面板 HTTPS）
+  cert unapply               Clear global applied domain lock / 解除全站域名锁定
+  cert renew <id|domain>     Renew ACME cert or resync local cert / 立即续期或重新同步
+  cert delete <id|domain>    Delete a certificate / 删除证书
 
-Nodes:
-  inbound list [--json]
-  inbound toggle <id>
-  inbound delete <id>
-  inbound export <id> [--json]
+Nodes / 节点管理:
+  inbound list [--json]      List all inbound nodes / 查看所有入站节点
+  inbound toggle <id>        Enable/disable a node / 启用或停用节点
+  inbound delete <id>        Delete a node / 删除节点
+  inbound export <id> [--json]  Export share URI & Clash YAML / 导出节点分享链接与配置
 
-Settings:
-  settings get [--json]
-  bbr                        Enable BBR + QUIC buffer tuning
+System / 系统与网络:
+  settings get [--json]      Show panel settings / 查看系统设置
+  bbr [on|off]               Enable or disable BBR + QUIC tuning / 开启或停止 BBR + QUIC 加速调优
 EOF
 }
 
@@ -142,10 +142,10 @@ print(json.dumps({
 }, ensure_ascii=False))
 PY
     else
-      echo "Service : ${SERVICE_NAME} ($(systemctl is-active "$SERVICE_NAME" 2>/dev/null || echo inactive))"
-      echo "Listen  : port ${PORT} path ${PATH_PREFIX:-/} (run 'concord-server tls status' for HTTPS mode)"
-      echo "Secret  : ${SECRET:-<not set>}"
-      echo "Data    : ${DATA_DIR}"
+      echo "Service / 服务状态 : ${SERVICE_NAME} ($(systemctl is-active "$SERVICE_NAME" 2>/dev/null || echo inactive))"
+      echo "Listen  / 监听端口 : port ${PORT}, path ${PATH_PREFIX:-/} (run 'concord-server tls status' for HTTPS mode)"
+      echo "Secret  / 登录密码 : ${SECRET:-<not set>}"
+      echo "Data    / 数据目录 : ${DATA_DIR}"
       api GET /api/panel-tls | emit || true
     fi
     ;;
@@ -166,9 +166,12 @@ print(json.dumps({"service": svc, "panelBase": base, "health": load(health),
                   "panelTls": load(tls), "core": load(core)}, ensure_ascii=False))
 PY
     else
-      echo "service: $SVC"; echo "panel:   $BASE -> $HEALTH"
-      echo "tls:"; echo "$TLS_JSON" | emit
-      echo "core:"; echo "$CORE_JSON" | emit
+      echo "Service / 服务状态 : $SVC"
+      echo "Panel   / 面板探活 : $BASE -> $HEALTH"
+      echo "TLS     / 面板证书 :"
+      echo "$TLS_JSON" | emit
+      echo "Core    / 代理核心 :"
+      echo "$CORE_JSON" | emit
     fi
     [[ "$SVC" == "active" ]] || exit 1
     ;;
@@ -276,7 +279,14 @@ PY
       *) echo "usage: settings get" >&2; exit 2 ;;
     esac
     ;;
-  bbr) api POST /api/system/bbr '{}' | emit ;;
+  bbr)
+    sub="${1:-on}"
+    case "$sub" in
+      on|enable) api POST /api/system/bbr '{}' | emit ;;
+      off|disable|stop) api DELETE /api/system/bbr | emit ;;
+      *) echo "usage / 用法: bbr [on|off]" >&2; exit 2 ;;
+    esac
+    ;;
   reset-secret)
     NEW_SECRET="${1:-$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 20)}"
     if grep -q '^CONCORD_WEB_SECRET=' "$ENV_FILE" 2>/dev/null; then
@@ -290,7 +300,7 @@ PY
     if [[ "$JSON" -eq 1 ]]; then
       python3 -c 'import json,sys; print(json.dumps({"ok":True,"secret":sys.argv[1]}))' "$NEW_SECRET"
     else
-      echo "New Panel Secret: ${NEW_SECRET}"
+      echo "New Panel Secret / 新登录密码: ${NEW_SECRET}"
     fi
     ;;
   upgrade-core)

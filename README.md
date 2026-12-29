@@ -30,12 +30,12 @@
 
 ## 一键安装（Linux systemd，推荐）
 
-**一条命令装好就能用，不提问、不配置。** 默认自签 HTTPS（无域名也能加密访问）、随机隐藏路径、20 位随机密码、自动放行防火墙；装完直接打印面板链接和下一步指引。详细配置之后在 Web 面板或 CLI 里改，不用重装：
+**一条命令装好就能用，不提问、不配置。** 默认开启 BBR + QUIC 调优、默认自签 HTTPS（无域名也能加密访问）、随机隐藏路径、20 位随机密码、自动放行防火墙，并默认预创建 6 个常用节点（VLESS Reality / Hysteria2 / TUIC v5 / AnyTLS / Shadowsocks 2022 / NaiveProxy）；装完直接打印面板链接和下一步指引。详细配置之后在 Web 面板或 CLI 里改，不用重装：
 
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/LastNever/concord-server/main/scripts/install.sh | \
-  sudo bash -s -- --bbr --acme
+  sudo bash -s -- --acme
 ```
 
 自定义端口、隐藏路径与密码（512MB 小内存机器可额外加 `--swap` 自动补 512MB Swap）：
@@ -138,13 +138,13 @@ flowchart LR
 | `--no-path` | 使用根路径 `/` | 关闭 |
 | `--secret <SECRET>` | 自定义面板登录密码 | 自动生成 20 位随机密码 |
 | `--data-dir <DIR>` | 数据、证书与持久化核心目录 | `/var/lib/concord-server` |
-| `--bbr` | 开启 BBR + fq + QUIC UDP 缓冲区调优 | 关闭 |
+| `--bbr` / `--no-bbr` | 开启 / 跳过 BBR + fq + QUIC UDP 缓冲区调优 | 默认开启 |
 | `--swap` | 无 Swap 时自动创建 512MB `/swapfile` | 关闭 |
 | `--tls <MODE>` | 面板原生 HTTPS：`self-signed`（自动生成自签证书）、`file`（自备证书）、`off`（明文 HTTP，走反代时用） | 首次安装 `self-signed`，升级保留原设置 |
 | `--tls-domain <DOMAIN>` | 自签证书域名（可选，没有域名用 IP 访问也可以） | 无 |
 | `--tls-cert <PATH>` / `--tls-key <PATH>` | `--tls file` 时的证书/私钥 PEM 路径 | 无 |
 | `--acme` | 安装 `acme.sh` 用于 ACME 证书申请与续签 | 关闭 |
-| `--protocols <LIST>` | 预创建节点协议（逗号分隔，如 `vless,hysteria2` 或 `none`） | 首次安装交互询问 |
+| `--protocols <LIST>` | 预创建节点协议（逗号分隔，如 `vless,hysteria2,tuic,anytls,shadowsocks,naive` 或 `none`） | 首次安装默认创建上述 6 个节点 |
 | `--enable-ipv6` | 为预创建协议统一额外创建同协议 IPv6 节点 | 首次安装交互询问一次 |
 | `--non-interactive` | 跳过交互提示，适合自动化脚本 | 关闭 |
 | `--proxy <URL>` | 安装过程使用的下载代理 | 无 |

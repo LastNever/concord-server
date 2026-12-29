@@ -24,7 +24,7 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
   const [acmeAvailable, setAcmeAvailable] = useState(false);
   const [appliedCertDomain, setAppliedCertDomain] = useState('');
   const [appliedDomain, setAppliedDomain] = useState('');
-  const [selectedDomain, setSelectedDomain] = useState('');
+  const [selectedId, setSelectedId] = useState('');
   const [wildcardPrefix, setWildcardPrefix] = useState('');
   const [applyToPanel, setApplyToPanel] = useState(true);
 
@@ -51,11 +51,12 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
       setAppliedCertDomain(res.appliedCertDomain || '');
       setAppliedDomain(res.appliedDomain || '');
 
-      const desired = selectAfter || selectedDomain || res.appliedCertDomain || res.certs[0]?.domain || '';
-      if (desired && res.certs.some((c) => c.domain === desired)) {
-        setSelectedDomain(desired);
+      const certKey = (c: CertView) => c.id || c.domain;
+      const desired = selectAfter || selectedId || res.appliedCertDomain || (res.certs[0] ? certKey(res.certs[0]) : '');
+      if (desired && res.certs.some((c) => certKey(c) === desired)) {
+        setSelectedId(desired);
       } else {
-        setSelectedDomain(res.certs[0]?.domain || '');
+        setSelectedId(res.certs[0] ? certKey(res.certs[0]) : '');
       }
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Failed to list certs', true);
@@ -66,21 +67,23 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
     load();
   }, []);
 
-  const selectedCert = certs.find((c) => c.domain === selectedDomain) ?? null;
+  const certKey = (c: CertView) => c.id || c.domain;
+  const selectedCert = certs.find((c) => certKey(c) === selectedId) ?? null;
   const selectedIsWildcard = Boolean(selectedCert?.info?.isWildcard && selectedCert.info.wildcardBase);
   const selectedPreviewDomain = selectedCert
     ? selectedIsWildcard
       ? wildcardPrefix.trim()
         ? `${wildcardPrefix.trim().toLowerCase()}.${selectedCert.info!.wildcardBase}`
         : `<prefix>.${selectedCert.info!.wildcardBase}`
-      : selectedCert.info?.sans?.find((s) => s && !s.startsWith('*.')) || selectedCert.domain
+      : selectedCert.info?.sans?.find((s) => s && !s.startsWith('*.')) || selectedCert.domain.replace(/^\*\./, '')
     : '';
 
   const handleSelectCert = (c: CertView) => {
-    setSelectedDomain(c.domain);
+    const id = certKey(c);
+    setSelectedId(id);
     // If selecting the currently applied wildcard cert, prefill its current prefix
     if (
-      c.domain === appliedCertDomain &&
+      id === appliedCertDomain &&
       c.info?.isWildcard &&
       c.info.wildcardBase &&
       appliedDomain.endsWith(`.${c.info.wildcardBase}`)
@@ -93,26 +96,26 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
 
   const handleCreate = async () => {
     const cleanDomain = domain.trim();
-    if (!cleanDomain) {
+    if (!cleanDomain && mode !== 'local-sync' && mode !== 'manual') {
       notify(lang === 'zh' ? '请填写证书标识或域名' : 'Domain is required', true);
       return;
     }
     setBusy(true);
     try {
-      let createdDomain = cleanDomain;
+      let createdId = cleanDomain;
       if (mode === 'self-signed') {
         const res = await api.createSelfSigned(cleanDomain);
-        createdDomain = res.cert.domain;
+        createdId = res.cert.id || res.cert.domain;
       } else if (mode === 'local-sync') {
         const res = await api.linkLocalCert({
           domain: cleanDomain,
           sourceCertPath: sourceCertPath.trim(),
           sourceKeyPath: sourceKeyPath.trim(),
         });
-        createdDomain = res.cert.domain;
+        createdId = res.cert.id || res.cert.domain;
       } else if (mode === 'manual') {
         const res = await api.saveManualCert({ domain: cleanDomain, certPem, keyPem });
-        createdDomain = res.cert.domain;
+        createdId = res.cert.id || res.cert.domain;
       } else {
         const dnsEnv: Record<string, string> = {};
         if (mode === 'acme-dns') {
@@ -132,12 +135,12 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
           ca,
           autoRenew: true,
         });
-        createdDomain = res.cert.domain;
+        createdId = res.cert.id || res.cert.domain;
       }
       notify(
         lang === 'zh'
-          ? '证书已添加并写入 Concord 目录，可在「已有证书」中一键应用'
-          : 'Certificate added; you can now apply it from Existing Certificates'
+          ? '证书已添加并写入 Concord 目录（不会覆盖已有证书），可在「已有证书」中一键应用'
+          : 'Certificate added without overwriting existing ones; apply it from Existing Certificates'
       );
       setDomain('');
       setSourceCertPath('');
@@ -145,7 +148,7 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
       setCertPem('');
       setKeyPem('');
       setSubTab('existing');
-      await load(createdDomain);
+      await load(createdId);
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Certificate operation failed', true);
     } finally {
@@ -166,13 +169,14 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
     }
     setBusy(true);
     try {
-      const res = await api.applyCert(selectedCert.domain, selectedIsWildcard ? wildcardPrefix.trim() : '', applyToPanel);
+      const id = certKey(selectedCert);
+      const res = await api.applyCert(id, selectedIsWildcard ? wildcardPrefix.trim() : '', applyToPanel);
       notify(
         lang === 'zh'
           ? `已一键应用域名 ${res.appliedDomain}（同步更新 ${res.updatedInbounds} 个节点，全站域名已锁定）`
           : `Applied ${res.appliedDomain} across panel, subscriptions, and ${res.updatedInbounds} inbounds`
       );
-      await load(selectedCert.domain);
+      await load(id);
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Apply failed', true);
     } finally {
@@ -352,16 +356,17 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
               {/* Selectable Cert Grid */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {certs.map((c) => {
+                  const id = certKey(c);
                   const days = c.info?.daysRemaining ?? 0;
                   const healthy = c.exists && c.info && !c.info.expired && days > 14;
-                  const isSelected = c.domain === selectedDomain;
-                  const isApplied = c.domain === appliedCertDomain && Boolean(appliedDomain);
+                  const isSelected = id === selectedId;
+                  const isApplied = id === appliedCertDomain && Boolean(appliedDomain);
                   const isLocal = c.provider === 'local-sync';
                   const isWildcard = Boolean(c.info?.isWildcard);
 
                   return (
                     <div
-                      key={c.domain}
+                      key={id}
                       onClick={() => handleSelectCert(c)}
                       className={`cs-card p-5 space-y-3 cursor-pointer transition border-2 ${
                         isSelected
@@ -378,6 +383,11 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
                               <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0" />
                             )}
                             <span className="font-bold font-mono truncate">{c.domain}</span>
+                            {id !== c.domain && (
+                              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-[var(--bg-tonal)] text-[var(--text-secondary)]">
+                                #{id}
+                              </span>
+                            )}
                             {isWildcard && (
                               <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">
                                 *.{c.info?.wildcardBase}
@@ -433,7 +443,7 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
                           {isLocal && (
                             <button
                               disabled={busy}
-                              onClick={() => handleRenew(c.domain, true)}
+                              onClick={() => handleRenew(id, true)}
                               className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--bg-tonal)] hover:bg-[var(--bg-tonal-hover)]"
                             >
                               <FolderSync className="w-3.5 h-3.5" />
@@ -443,7 +453,7 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
                           {c.provider.startsWith('acme-') && (
                             <button
                               disabled={busy}
-                              onClick={() => handleRenew(c.domain, false)}
+                              onClick={() => handleRenew(id, false)}
                               className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--bg-tonal)] hover:bg-[var(--bg-tonal-hover)]"
                             >
                               <RefreshCw className="w-3.5 h-3.5" />
@@ -451,7 +461,7 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
                             </button>
                           )}
                           <button
-                            onClick={() => handleDelete(c.domain)}
+                            onClick={() => handleDelete(id)}
                             className="p-1.5 rounded-lg bg-rose-500/10 text-rose-500 hover:bg-rose-500/20"
                             title={t('delete')}
                           >
@@ -474,6 +484,7 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
                     </h3>
                     <span className="font-mono text-[11px] px-2.5 py-1 rounded-full bg-[var(--bg-tonal)]">
                       {selectedCert.domain}
+                      {certKey(selectedCert) !== selectedCert.domain ? ` (#${certKey(selectedCert)})` : ''}
                     </span>
                   </div>
 
@@ -609,13 +620,13 @@ export function CertsPage({ notify }: { notify: (msg: string, err?: boolean) => 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
             <label className="space-y-1">
               <span>
-                {mode === 'local-sync'
+                {mode === 'local-sync' || mode === 'manual'
                   ? lang === 'zh'
-                    ? '证书标识 / 主域名（如 example.com）'
-                    : 'Certificate Identifier / Base Domain'
+                    ? '证书标识 / 域名（可选，留空自动从证书识别；支持 *.example.com）'
+                    : 'Certificate Domain (optional, auto-detected if blank; supports *.example.com)'
                   : lang === 'zh'
-                  ? '域名 (FQDN)'
-                  : 'Domain (FQDN)'}
+                  ? '域名 (FQDN，DNS-01 支持 *.example.com)'
+                  : 'Domain (FQDN; *.example.com supported with DNS-01)'}
               </span>
               <input
                 className="cs-input font-mono"

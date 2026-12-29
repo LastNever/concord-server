@@ -1,13 +1,20 @@
 import { useEffect, useState } from 'react';
-import { Check, Copy, Link2, RefreshCw, Route, Shield } from 'lucide-react';
+import { Check, Copy, Download, Link2, RefreshCw, Route, Shield, ShieldAlert } from 'lucide-react';
 import { api, getBasePath } from '../api';
 import { QrCode } from '../components/QrCode';
 import { useI18n } from '../i18n';
 import type { ServerSettings } from '../types';
 
+function decodeBase64Utf8(b64: string): string {
+  const bin = atob(b64.trim());
+  const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+
 export function RoutingPage({ notify }: { notify: (msg: string, err?: boolean) => void }) {
   const { t, lang } = useI18n();
   const [settings, setSettings] = useState<ServerSettings | null>(null);
+  const [panelTlsMode, setPanelTlsMode] = useState('');
   const [domainsText, setDomainsText] = useState('');
   const [customRulesText, setCustomRulesText] = useState('');
   const [saving, setSaving] = useState(false);
@@ -19,6 +26,12 @@ export function RoutingPage({ notify }: { notify: (msg: string, err?: boolean) =
       setSettings(res.settings);
       setDomainsText(res.settings.routing.upstreamProxy.domains.join('\n'));
       setCustomRulesText(res.settings.routing.customRules.join('\n'));
+      try {
+        const tls = await api.panelTls();
+        setPanelTlsMode(tls.effectiveMode || '');
+      } catch {
+        // older backend
+      }
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Failed to load', true);
     }
@@ -91,6 +104,45 @@ export function RoutingPage({ notify }: { notify: (msg: string, err?: boolean) =
     setTimeout(() => setCopied(''), 1500);
   };
 
+  const localSubBase = `${getBasePath()}/sub/${settings.subToken}`;
+
+  const downloadClashYaml = async () => {
+    try {
+      const res = await fetch(localSubBase, { credentials: 'include' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      const blob = new Blob([text], { type: 'application/yaml;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${(settings.serverName || 'concord').replace(/[^A-Za-z0-9_-]/g, '') || 'concord'}.yaml`;
+      a.click();
+      URL.revokeObjectURL(url);
+      notify(lang === 'zh' ? '已下载 YAML 配置文件，可直接拖入客户端导入' : 'Downloaded YAML profile');
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Download failed', true);
+    }
+  };
+
+  const copyAllUris = async () => {
+    try {
+      const res = await fetch(`${localSubBase}?format=uri`, { credentials: 'include' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const b64 = await res.text();
+      const lines = decodeBase64Utf8(b64).trim();
+      if (!lines) {
+        notify(lang === 'zh' ? '当前没有已启用的节点可导出' : 'No enabled nodes to export', true);
+        return;
+      }
+      await navigator.clipboard.writeText(lines);
+      setCopied('all-uris');
+      setTimeout(() => setCopied(''), 1500);
+      notify(lang === 'zh' ? '已复制全部节点链接，可在客户端直接从剪贴板导入' : 'Copied all node URIs');
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Copy failed', true);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* Private Subscription Card */}
@@ -122,6 +174,47 @@ export function RoutingPage({ notify }: { notify: (msg: string, err?: boolean) =
               {lang === 'zh' ? '轮换 Token' : 'Rotate Token'}
             </button>
           </div>
+        </div>
+
+        {panelTlsMode === 'self-signed' && (
+          <div className="cs-tonal border-l-4 border-l-amber-500 p-3.5 text-xs flex items-start gap-2.5">
+            <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="font-semibold">
+                {lang === 'zh'
+                  ? '无域名自签模式提示：客户端无法直接拉取自签 HTTPS 订阅链接'
+                  : 'Self-signed HTTPS note: clients reject untrusted HTTPS subscription URLs'}
+              </div>
+              <p className="text-[var(--text-secondary)]">
+                {lang === 'zh'
+                  ? '无域名时可直接使用下方「下载 YAML 配置文件」或「复制全部节点链接」一键导入客户端；若有域名，在「证书与续期」绑定正式证书后即可在线拉取订阅。'
+                  : 'Without a domain, use "Download YAML Profile" or "Copy All Node URIs" below to import into your client. Bind a formal certificate on the Certificates page to enable online HTTPS subscriptions.'}
+              </p>
+            </div>
+          </div>
+        )}
+
+        <div className="flex flex-wrap gap-2 text-xs">
+          <button
+            disabled={!settings.subEnabled}
+            onClick={downloadClashYaml}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl font-semibold bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white"
+          >
+            <Download className="w-3.5 h-3.5" />
+            {lang === 'zh' ? '下载 YAML 配置文件（无域名推荐）' : 'Download YAML Profile'}
+          </button>
+          <button
+            disabled={!settings.subEnabled}
+            onClick={copyAllUris}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl font-semibold bg-[var(--bg-tonal)] hover:bg-[var(--bg-tonal-hover)] disabled:opacity-50"
+          >
+            {copied === 'all-uris' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+            {copied === 'all-uris'
+              ? t('copied')
+              : lang === 'zh'
+              ? '复制全部节点链接（剪贴板导入）'
+              : 'Copy All Node URIs'}
+          </button>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-center">

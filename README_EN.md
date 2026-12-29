@@ -30,11 +30,11 @@
 
 ## One-Click Install (Linux systemd, Recommended)
 
-Listens on `0.0.0.0:2053` by default with an auto-generated secret URL path and 20-character password, and opens the panel port in your host firewall automatically:
+Listens on `0.0.0.0:2053` by default with native self-signed HTTPS, BBR + QUIC tuning enabled, an auto-generated secret URL path and 20-character password, automatic host firewall rules, and 6 pre-created nodes (`vless` Reality, `hysteria2`, `tuic` v5, `anytls`, `shadowsocks` 2022, `naive` Proxy):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/LastNever/concord-server/main/scripts/install.sh | \
-  sudo bash -s -- --bbr --acme
+  sudo bash -s -- --acme
 ```
 
 Customize port, secret path, and password (add `--swap` on 512MB VPSes):

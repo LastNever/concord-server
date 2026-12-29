@@ -174,13 +174,20 @@ PY
     ;;
   tls)
     sub="${1:-status}"; shift || true
+    # Clear any legacy CONCORD_PANEL_TLS env override so Web/CLI switches persist across restarts
+    clear_panel_tls_env() {
+      if [[ -w "$ENV_FILE" ]] && grep -q '^CONCORD_PANEL_TLS=' "$ENV_FILE" 2>/dev/null; then
+        sed -i '/^CONCORD_PANEL_TLS=/d' "$ENV_FILE" 2>/dev/null || true
+      fi
+    }
     case "$sub" in
       status) api GET /api/panel-tls | emit ;;
-      self-signed) api PUT /api/panel-tls '{"mode":"self-signed"}' | emit ;;
-      off) api PUT /api/panel-tls '{"mode":"off"}' | emit ;;
-      auto) api PUT /api/panel-tls '{"mode":""}' | emit ;;
+      self-signed) clear_panel_tls_env; api PUT /api/panel-tls '{"mode":"self-signed"}' | emit ;;
+      off) clear_panel_tls_env; api PUT /api/panel-tls '{"mode":"off"}' | emit ;;
+      auto) clear_panel_tls_env; api PUT /api/panel-tls '{"mode":""}' | emit ;;
       use-cert)
         [[ $# -ge 1 ]] || { echo "usage: tls use-cert <domain>" >&2; exit 2; }
+        clear_panel_tls_env
         api PUT /api/panel-tls "{\"mode\":\"cert\",\"domain\":\"$1\"}" | emit ;;
       acme)
         [[ $# -ge 1 ]] || { echo "usage: tls acme <domain> [--http|--dns provider --dns-env K=V]" >&2; exit 2; }
@@ -198,6 +205,7 @@ PY
           esac
         done
         BODY="$(python3 -c 'import json,sys; print(json.dumps({"domain":sys.argv[1],"mode":sys.argv[2],"dnsProvider":sys.argv[3],"dnsEnv":json.loads(sys.argv[4]),"autoRenew":True}))' "$DOMAIN" "$MODE" "$PROVIDER" "$DNS_ENV")"
+        clear_panel_tls_env
         api POST /api/certs/acme "$BODY" | emit || exit 1
         api POST "/api/certs/${DOMAIN}/apply" '{"panel":true}' | emit ;;
       *) echo "unknown tls subcommand: $sub" >&2; usage >&2; exit 2 ;;

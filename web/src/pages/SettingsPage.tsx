@@ -219,8 +219,8 @@ export function SettingsPage({ notify }: { notify: (msg: string, err?: boolean) 
             </div>
             <p className="text-[var(--text-muted)]">
               {lang === 'zh'
-                ? '有域名想用正式证书：到「TLS 证书」页申请或关联证书后一键应用，面板会自动切换。也可以用 CLI：concord-server tls acme 你的域名'
-                : 'For a formal cert, apply one on the TLS Certificates page; the panel switches automatically. Or CLI: concord-server tls acme your.domain'}
+                ? '自签模式请用纯 IP 访问（不要用开了 HSTS 的域名，否则浏览器会拦截）。有域名想用正式证书：到「证书与续期」页申请或关联证书后一键应用，面板会自动热切换；或用 CLI：concord-server tls acme 你的域名'
+                : 'In self-signed mode, access via pure IP (domains with HSTS will be blocked by browsers). For a formal cert, apply one on the Certificates page; the panel hot-switches automatically. Or CLI: concord-server tls acme your.domain'}
             </p>
           </>
         ) : (

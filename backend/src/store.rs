@@ -181,6 +181,10 @@ pub struct Inbound {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedCert {
+    /// Unique certificate storage key (directory name under `certs/<id>/`).
+    /// Legacy records without `id` fall back to `domain`.
+    #[serde(default)]
+    pub id: String,
     pub domain: String,
     /// "acme-http" | "acme-dns" | "local-sync" | "manual" | "self-signed"
     pub provider: String,
@@ -201,6 +205,16 @@ pub struct ManagedCert {
     pub last_renewed_at: Option<DateTime<Utc>>,
     #[serde(default, rename = "lastError")]
     pub last_error: String,
+}
+
+impl ManagedCert {
+    pub fn storage_key(&self) -> &str {
+        if self.id.trim().is_empty() {
+            &self.domain
+        } else {
+            &self.id
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

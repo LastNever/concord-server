@@ -148,13 +148,17 @@ export function InboundsPage({ notify }: { notify: (msg: string, err?: boolean) 
     draft.name = `${proto}-${suffix}`;
     if (draft.tlsEnabled && !draft.reality?.enabled) {
       if (appliedCertDomain && appliedDomain) {
-        const appliedCert = certs.find((c) => c.domain === appliedCertDomain);
+        const appliedCert = certs.find((c) => (c.id || c.domain) === appliedCertDomain);
         draft.tlsDomain = appliedCertDomain;
         draft.tlsSni = appliedDomain;
         draft.skipCertVerify = Boolean(appliedCert?.info?.isSelfSigned);
       } else if (certs.length > 0) {
-        draft.tlsDomain = certs[0].domain;
-        draft.skipCertVerify = Boolean(certs[0].info?.isSelfSigned);
+        const first = certs[0];
+        draft.tlsDomain = first.id || first.domain;
+        draft.tlsSni =
+          first.info?.sans?.find((s) => s && !s.startsWith('*.')) ||
+          first.domain.replace(/^\*\./, '');
+        draft.skipCertVerify = Boolean(first.info?.isSelfSigned);
       }
     }
     try {
@@ -879,19 +883,36 @@ export function InboundsPage({ notify }: { notify: (msg: string, err?: boolean) 
                     <select
                       className="cs-input font-mono"
                       value={editing.tlsDomain}
-                      onChange={(e) => setEditing({ ...editing, tlsDomain: e.target.value })}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        const picked = certs.find((c) => (c.id || c.domain) === val);
+                        const nextSni = picked
+                          ? picked.info?.sans?.find((s) => s && !s.startsWith('*.')) ||
+                            picked.domain.replace(/^\*\./, '')
+                          : '';
+                        setEditing({
+                          ...editing,
+                          tlsDomain: val,
+                          tlsSni: nextSni,
+                          skipCertVerify: picked ? Boolean(picked.info?.isSelfSigned) : editing.skipCertVerify,
+                        });
+                      }}
                     >
                       <option value="">
                         {lang === 'zh'
                           ? '-- 选择托管证书（或留空让 QUIC 自动临时自签）--'
                           : '-- Select Managed Cert (or empty for auto self-signed on QUIC) --'}
                       </option>
-                      {certs.map((c) => (
-                        <option key={c.domain} value={c.domain}>
-                          {c.domain} ({c.provider}
-                          {c.info ? `, ${c.info.daysRemaining}d` : ''})
-                        </option>
-                      ))}
+                      {certs.map((c) => {
+                        const cid = c.id || c.domain;
+                        return (
+                          <option key={cid} value={cid}>
+                            {c.domain}
+                            {cid !== c.domain ? ` (#${cid})` : ''} ({c.provider}
+                            {c.info ? `, ${c.info.daysRemaining}d` : ''})
+                          </option>
+                        );
+                      })}
                     </select>
                   ))}
               </div>

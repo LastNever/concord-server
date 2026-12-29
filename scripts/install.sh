@@ -21,11 +21,12 @@ TLS_EXPLICIT=0
 PROXY="${CONCORD_PROXY:-}"
 MIRROR="${CONCORD_GITHUB_MIRROR:-}"
 
-ENABLE_BBR=0
+ENABLE_BBR=1
 ENABLE_SWAP=0
 INSTALL_ACME=0
 NO_START=0
 NON_INTERACTIVE=0
+DEFAULT_INIT_PROTOCOLS="vless,hysteria2,tuic,anytls,shadowsocks,naive"
 INIT_PROTOCOLS=""
 PROTOCOLS_EXPLICIT=0
 INIT_IPV6=""
@@ -67,7 +68,8 @@ Options:
   --no-path              Serve panel at root path /
   --secret <SECRET>      Panel login secret (auto-generated high-entropy password if omitted)
   --data-dir <DIR>       Persistent data directory (default: /var/lib/concord-server)
-  --bbr                  Enable BBR + FQ + QUIC UDP buffer sysctl tuning (512MB VPS safe)
+  --bbr                  Enable BBR + FQ + QUIC UDP buffer sysctl tuning (enabled by default)
+  --no-bbr               Skip BBR + QUIC sysctl tuning
   --swap                 Create a 512MB swapfile if host RAM <= 1GB and swap is 0
   --tls <MODE>           Panel native HTTPS: self-signed (default on fresh install),
                          file (use --tls-cert/--tls-key), cert (managed cert by --tls-domain, hot-reloaded on renewal/sync), or off (plain HTTP behind
@@ -76,7 +78,8 @@ Options:
   --tls-cert <PATH>      Panel TLS certificate PEM (with --tls file)
   --tls-key <PATH>       Panel TLS private key PEM (with --tls file)
   --acme                 Install lightweight acme.sh for Let's Encrypt / ZeroSSL auto-renewal
-  --protocols <LIST>     Pre-create inbounds (comma-separated: vless,hysteria2,tuic,anytls,trojan,shadowsocks or none)
+  --protocols <LIST>     Pre-create inbounds (comma-separated: vless/reality,hysteria2/hy2,tuic/tu5,anytls/antls,trojan,shadowsocks/ss2022,naive/naiveproxy or none;
+                         fresh install defaults to: vless,hysteria2,tuic,anytls,shadowsocks,naive)
   --enable-ipv6          Also create a paired IPv6 inbound for each selected protocol
   --no-ipv6              Create IPv4 inbounds only
   --non-interactive      Accepted for compatibility (installer is always non-interactive)
@@ -98,6 +101,7 @@ while [[ $# -gt 0 ]]; do
     --secret)    [[ $# -ge 2 ]] || die "--secret requires a value"; WEB_SECRET="$2"; SECRET_EXPLICIT=1; shift 2 ;;
     --data-dir)  [[ $# -ge 2 ]] || die "--data-dir requires a value"; DATA_DIR="$2"; DATA_DIR_EXPLICIT=1; shift 2 ;;
     --bbr)       ENABLE_BBR=1; shift ;;
+    --no-bbr)    ENABLE_BBR=0; shift ;;
     --swap)      ENABLE_SWAP=1; shift ;;
     --tls)       [[ $# -ge 2 ]] || die "--tls requires a value"; PANEL_TLS="$2"; TLS_EXPLICIT=1; shift 2 ;;
     --tls-domain) [[ $# -ge 2 ]] || die "--tls-domain requires a value"; PANEL_TLS_DOMAIN="$2"; shift 2 ;;
@@ -245,13 +249,19 @@ EXISTING_TLS="$(read_env_key CONCORD_PANEL_TLS)"
 [[ "$PORT_EXPLICIT" -eq 0 ]] && WEB_PORT="${EXISTING_PORT:-2053}"
 [[ "$BIND_EXPLICIT" -eq 0 ]] && BIND_HOST="${EXISTING_BIND:-0.0.0.0}"
 [[ "$DATA_DIR_EXPLICIT" -eq 0 ]] && DATA_DIR="${EXISTING_DIR:-/var/lib/concord-server}"
-# Fresh installs default to native self-signed HTTPS (no reverse proxy needed);
-# upgrades keep whatever the existing env says (unset = plain HTTP, unchanged).
-if [[ "$TLS_EXPLICIT" -eq 0 && -z "$PANEL_TLS" ]]; then
-  if [[ "$IS_UPGRADE" -eq 1 ]]; then PANEL_TLS="${EXISTING_TLS:-off}"; else PANEL_TLS="self-signed"; fi
+# Only persist CONCORD_PANEL_TLS in env when explicitly requested via --tls or pre-set env.
+# Otherwise leave it unset so Web UI / CLI TLS mode switches persist across restarts
+# (backend defaults to native self-signed HTTPS on fresh install, or applied cert once set).
+EFFECTIVE_PANEL_TLS="$PANEL_TLS"
+if [[ "$TLS_EXPLICIT" -eq 0 && -z "$EFFECTIVE_PANEL_TLS" ]]; then
+  if [[ "$IS_UPGRADE" -eq 1 && -n "$EXISTING_TLS" ]]; then
+    EFFECTIVE_PANEL_TLS="$EXISTING_TLS"
+  else
+    EFFECTIVE_PANEL_TLS="self-signed"
+  fi
 fi
-case "$PANEL_TLS" in off|self-signed|file|cert) ;; *) die "--tls must be off, self-signed, file or cert" ;; esac
-if [[ "$PANEL_TLS" == "file" && ( -z "$PANEL_TLS_CERT" || -z "$PANEL_TLS_KEY" ) ]]; then
+case "$EFFECTIVE_PANEL_TLS" in off|self-signed|file|cert) ;; *) die "--tls must be off, self-signed, file or cert" ;; esac
+if [[ "$EFFECTIVE_PANEL_TLS" == "file" && ( -z "$PANEL_TLS_CERT" || -z "$PANEL_TLS_KEY" ) ]]; then
   die "--tls file requires --tls-cert and --tls-key"
 fi
 
@@ -272,7 +282,10 @@ upsert_env_key CONCORD_DATA_DIR "$DATA_DIR"
 upsert_env_key CONCORD_SEED_DIR "${SHARE_DIR}/seed"
 upsert_env_key CONCORD_MUSL_DIR "${LIB_DIR}/musl"
 upsert_env_key CONCORD_SERVER_WORKERS "2"
-upsert_env_key CONCORD_PANEL_TLS "$PANEL_TLS"
+if [[ "$TLS_EXPLICIT" -eq 1 || -n "$PANEL_TLS" ]]; then
+  upsert_env_key CONCORD_PANEL_TLS "$EFFECTIVE_PANEL_TLS"
+fi
+PANEL_TLS="$EFFECTIVE_PANEL_TLS"
 [[ -n "$PANEL_TLS_DOMAIN" ]] && upsert_env_key CONCORD_PANEL_TLS_DOMAIN "$PANEL_TLS_DOMAIN"
 [[ -n "$PANEL_TLS_CERT" ]] && upsert_env_key CONCORD_PANEL_TLS_CERT "$PANEL_TLS_CERT"
 [[ -n "$PANEL_TLS_KEY" ]] && upsert_env_key CONCORD_PANEL_TLS_KEY "$PANEL_TLS_KEY"
@@ -281,16 +294,20 @@ if [[ "$SECRET_EXPLICIT" -eq 1 && -n "$WEB_SECRET" ]]; then
 fi
 chmod 0600 "$ENV_FILE"
 
-# Optional BBR + FQ + QUIC UDP Buffer Tuning (512MB VPS Safe)
+# Default BBR + FQ + QUIC UDP Buffer Tuning (512MB VPS Safe; pass --no-bbr to skip)
 if [[ "$ENABLE_BBR" -eq 1 ]]; then
   info "Applying BBR + FQ + QUIC UDP buffer kernel optimization..."
   modprobe tcp_bbr 2>/dev/null || true
+  if [[ -d /etc/modules-load.d ]]; then
+    echo "tcp_bbr" > /etc/modules-load.d/99-concord-bbr.conf 2>/dev/null || true
+  fi
   MEM_KB="$(awk '/MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 524288)"
   if [[ "$MEM_KB" -le 786432 ]]; then
     BUF_CAP=8388608
   else
     BUF_CAP=16777216
   fi
+  mkdir -p /etc/sysctl.d 2>/dev/null || true
   cat > /etc/sysctl.d/99-concord-server.conf <<EOF
 # Managed by concord-server
 net.core.default_qdisc = fq
@@ -306,7 +323,8 @@ net.ipv4.udp_rmem_min = 16384
 net.ipv4.udp_wmem_min = 16384
 EOF
   sysctl -p /etc/sysctl.d/99-concord-server.conf >/dev/null 2>&1 || warn "Some sysctl keys were skipped by this kernel."
-  ok "Kernel BBR & QUIC tuning applied (buf_cap=${BUF_CAP})."
+  ACTIVE_CC="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)"
+  ok "Kernel BBR & QUIC tuning applied (cc=${ACTIVE_CC}, buf_cap=${BUF_CAP})."
 fi
 
 # Optional 512MB Swap Guard for Low-RAM VPS
@@ -408,7 +426,7 @@ fi
 PUBLIC_IP="$(curl -fsS --connect-timeout 3 https://api.ipify.org 2>/dev/null || echo '<SERVER_IP>')"
 
 # ==============================================================================
-# Optional Initial Inbound Provisioning (Interactive or via --protocols)
+# Initial Inbound Provisioning (Fresh install defaults to 6 nodes, or --protocols)
 # ==============================================================================
 SELECTED_PROTOS=()
 CREATED_NODES=()
@@ -433,10 +451,11 @@ parse_proto_tokens() {
       ""|0|none|skip) ;;
       1|vless|reality) add_proto_unique "vless" ;;
       2|hysteria2|hy2) add_proto_unique "hysteria2" ;;
-      3|tuic) add_proto_unique "tuic" ;;
-      4|anytls) add_proto_unique "anytls" ;;
+      3|tuic|tu5|tuic5) add_proto_unique "tuic" ;;
+      4|anytls|antls) add_proto_unique "anytls" ;;
       5|trojan) add_proto_unique "trojan" ;;
       6|shadowsocks|ss|ss2022) add_proto_unique "shadowsocks" ;;
+      7|naive|naiveproxy) add_proto_unique "naive" ;;
       *) warn "Unknown protocol choice ignored: ${token}" ;;
     esac
   done
@@ -445,6 +464,8 @@ parse_proto_tokens() {
 if [[ "$NO_START" -eq 0 && "$HAS_SYSTEMD" -eq 1 ]] && systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
   if [[ "$PROTOCOLS_EXPLICIT" -eq 1 ]]; then
     parse_proto_tokens "$INIT_PROTOCOLS"
+  elif [[ "$IS_UPGRADE" -eq 0 ]]; then
+    parse_proto_tokens "$DEFAULT_INIT_PROTOCOLS"
   fi
 
   if [[ "${#SELECTED_PROTOS[@]}" -gt 0 ]]; then
@@ -461,7 +482,16 @@ if [[ "$NO_START" -eq 0 && "$HAS_SYSTEMD" -eq 1 ]] && systemctl is-active --quie
       sleep 0.5
     done
 
-    if [[ "$READY" -eq 1 && "$SECRET_DISPLAY" != "(from CONCORD_WEB_SECRET)" ]]; then
+    # Avoid duplicating default nodes if a pre-existing store already contains inbounds
+    SKIP_DEFAULT_PROVISION=0
+    if [[ "$READY" -eq 1 && "$PROTOCOLS_EXPLICIT" -eq 0 && "$SECRET_DISPLAY" != "(from CONCORD_WEB_SECRET)" ]]; then
+      EXISTING_INBOUNDS="$(curl -kfsS -H "Authorization: Bearer ${SECRET_DISPLAY}" "${API_BASE}/api/inbounds" 2>/dev/null || true)"
+      if [[ -n "$EXISTING_INBOUNDS" && "$EXISTING_INBOUNDS" != *'"inbounds":[]'* ]]; then
+        SKIP_DEFAULT_PROVISION=1
+      fi
+    fi
+
+    if [[ "$READY" -eq 1 && "$SKIP_DEFAULT_PROVISION" -eq 0 && "$SECRET_DISPLAY" != "(from CONCORD_WEB_SECRET)" ]]; then
       json_field() {
         local json="$1" key="$2"
         printf '%s' "$json" | sed -n "s/.*\"${key}\":\"\\([^\"]*\\)\".*/\\1/p" | head -n1
@@ -499,12 +529,20 @@ if [[ "$NO_START" -eq 0 && "$HAS_SYSTEMD" -eq 1 ]] && systemctl is-active --quie
       }
 
       SELF_CERT_READY=0
+      SELF_CERT_ID="self-concord.local"
       ensure_temp_self_cert() {
         [[ "$SELF_CERT_READY" -eq 1 ]] && return 0
-        curl -fsS -X POST "${API_BASE}/api/certs/self-signed" \
-          -H "Authorization: Bearer ${SECRET_DISPLAY}" \
-          -H "Content-Type: application/json" \
-          -d '{"domain":"self-concord.local"}' >/dev/null 2>&1 || true
+        local certs_json
+        certs_json="$(curl -kfsS -H "Authorization: Bearer ${SECRET_DISPLAY}" "${API_BASE}/api/certs" 2>/dev/null || true)"
+        if [[ "$certs_json" != *'"id":"self-concord.local"'* && "$certs_json" != *'"domain":"self-concord.local"'* ]]; then
+          local created_json created_id
+          created_json="$(curl -kfsS -X POST "${API_BASE}/api/certs/self-signed" \
+            -H "Authorization: Bearer ${SECRET_DISPLAY}" \
+            -H "Content-Type: application/json" \
+            -d '{"domain":"self-concord.local"}' 2>/dev/null || true)"
+          created_id="$(json_field "$created_json" id)"
+          [[ -n "$created_id" ]] && SELF_CERT_ID="$created_id"
+        fi
         SELF_CERT_READY=1
       }
 
@@ -519,8 +557,8 @@ if [[ "$NO_START" -eq 0 && "$HAS_SYSTEMD" -eq 1 ]] && systemctl is-active --quie
         case "$proto" in
           vless)
             PORT="$(pick_port 443)"
-            KP_JSON="$(curl -fsS -X POST -H "Authorization: Bearer ${SECRET_DISPLAY}" "${API_BASE}/api/crypto/reality")"
-            UID_JSON="$(curl -fsS -X POST -H "Authorization: Bearer ${SECRET_DISPLAY}" "${API_BASE}/api/crypto/uuid")"
+            KP_JSON="$(curl -kfsS -X POST -H "Authorization: Bearer ${SECRET_DISPLAY}" "${API_BASE}/api/crypto/reality")"
+            UID_JSON="$(curl -kfsS -X POST -H "Authorization: Bearer ${SECRET_DISPLAY}" "${API_BASE}/api/crypto/uuid")"
             R_PRIV="$(json_field "$KP_JSON" privateKey)"
             R_PUB="$(json_field "$KP_JSON" publicKey)"
             R_SID="$(json_field "$KP_JSON" shortId)"
@@ -530,43 +568,50 @@ if [[ "$NO_START" -eq 0 && "$HAS_SYSTEMD" -eq 1 ]] && systemctl is-active --quie
           hysteria2)
             ensure_temp_self_cert
             PORT="$(pick_port 8443)"
-            PW_JSON="$(curl -fsS -X POST -H "Authorization: Bearer ${SECRET_DISPLAY}" -H "Content-Type: application/json" -d '{"length":24}' "${API_BASE}/api/crypto/password")"
+            PW_JSON="$(curl -kfsS -X POST -H "Authorization: Bearer ${SECRET_DISPLAY}" -H "Content-Type: application/json" -d '{"length":24}' "${API_BASE}/api/crypto/password")"
             U_PW="$(json_field "$PW_JSON" password)"
-            PAYLOAD="{\"id\":\"\",\"name\":\"hysteria2-in\",\"remark\":\"Hysteria2\",\"protocol\":\"hysteria2\",\"enabled\":true,\"ipFamily\":\"ipv4\",\"listen\":\"0.0.0.0\",\"port\":\"${PORT}\",\"portHopping\":\"\",\"publicHost\":\"\",\"tlsDomain\":\"self-concord.local\",\"tlsSni\":\"self-concord.local\",\"tlsEnabled\":true,\"skipCertVerify\":true,\"alpn\":[],\"transport\":\"tcp\",\"wsPath\":\"\",\"grpcServiceName\":\"\",\"xhttpPath\":\"\",\"xhttpHost\":\"\",\"xhttpMode\":\"\",\"cipher\":\"\",\"password\":\"\",\"udp\":true,\"obfs\":\"none\",\"obfsPassword\":\"\",\"upMbps\":\"\",\"downMbps\":\"\",\"ignoreClientBandwidth\":false,\"masquerade\":\"https://www.bing.com\",\"congestionController\":\"\",\"bbrProfile\":\"standard\",\"paddingScheme\":\"\",\"networks\":[],\"allowInsecure\":false,\"users\":[{\"username\":\"owner\",\"uuid\":\"\",\"password\":\"${U_PW}\",\"flow\":\"\",\"alter_id\":0}],\"createdAt\":\"${NOW_ISO}\",\"updatedAt\":\"${NOW_ISO}\"}"
+            PAYLOAD="{\"id\":\"\",\"name\":\"hysteria2-in\",\"remark\":\"Hysteria2\",\"protocol\":\"hysteria2\",\"enabled\":true,\"ipFamily\":\"ipv4\",\"listen\":\"0.0.0.0\",\"port\":\"${PORT}\",\"portHopping\":\"\",\"publicHost\":\"\",\"tlsDomain\":\"${SELF_CERT_ID}\",\"tlsSni\":\"self-concord.local\",\"tlsEnabled\":true,\"skipCertVerify\":true,\"alpn\":[],\"transport\":\"tcp\",\"wsPath\":\"\",\"grpcServiceName\":\"\",\"xhttpPath\":\"\",\"xhttpHost\":\"\",\"xhttpMode\":\"\",\"cipher\":\"\",\"password\":\"\",\"udp\":true,\"obfs\":\"none\",\"obfsPassword\":\"\",\"upMbps\":\"\",\"downMbps\":\"\",\"ignoreClientBandwidth\":false,\"masquerade\":\"https://www.bing.com\",\"congestionController\":\"\",\"bbrProfile\":\"standard\",\"paddingScheme\":\"\",\"networks\":[],\"allowInsecure\":false,\"users\":[{\"username\":\"owner\",\"uuid\":\"\",\"password\":\"${U_PW}\",\"flow\":\"\",\"alter_id\":0}],\"createdAt\":\"${NOW_ISO}\",\"updatedAt\":\"${NOW_ISO}\"}"
             ;;
           tuic)
             ensure_temp_self_cert
             PORT="$(pick_port 9443)"
-            UID_JSON="$(curl -fsS -X POST -H "Authorization: Bearer ${SECRET_DISPLAY}" "${API_BASE}/api/crypto/uuid")"
-            PW_JSON="$(curl -fsS -X POST -H "Authorization: Bearer ${SECRET_DISPLAY}" -H "Content-Type: application/json" -d '{"length":20}' "${API_BASE}/api/crypto/password")"
+            UID_JSON="$(curl -kfsS -X POST -H "Authorization: Bearer ${SECRET_DISPLAY}" "${API_BASE}/api/crypto/uuid")"
+            PW_JSON="$(curl -kfsS -X POST -H "Authorization: Bearer ${SECRET_DISPLAY}" -H "Content-Type: application/json" -d '{"length":20}' "${API_BASE}/api/crypto/password")"
             U_UUID="$(json_field "$UID_JSON" uuid)"
             U_PW="$(json_field "$PW_JSON" password)"
-            PAYLOAD="{\"id\":\"\",\"name\":\"tuic-in\",\"remark\":\"TUIC-v5\",\"protocol\":\"tuic\",\"enabled\":true,\"ipFamily\":\"ipv4\",\"listen\":\"0.0.0.0\",\"port\":\"${PORT}\",\"portHopping\":\"\",\"publicHost\":\"\",\"tlsDomain\":\"self-concord.local\",\"tlsSni\":\"self-concord.local\",\"tlsEnabled\":true,\"skipCertVerify\":true,\"alpn\":[\"h3\"],\"transport\":\"tcp\",\"wsPath\":\"\",\"grpcServiceName\":\"\",\"xhttpPath\":\"\",\"xhttpHost\":\"\",\"xhttpMode\":\"\",\"cipher\":\"\",\"password\":\"\",\"udp\":true,\"obfs\":\"none\",\"obfsPassword\":\"\",\"upMbps\":\"\",\"downMbps\":\"\",\"ignoreClientBandwidth\":false,\"masquerade\":\"\",\"congestionController\":\"bbr\",\"bbrProfile\":\"standard\",\"paddingScheme\":\"\",\"networks\":[],\"allowInsecure\":false,\"users\":[{\"username\":\"owner\",\"uuid\":\"${U_UUID}\",\"password\":\"${U_PW}\",\"flow\":\"\",\"alter_id\":0}],\"createdAt\":\"${NOW_ISO}\",\"updatedAt\":\"${NOW_ISO}\"}"
+            PAYLOAD="{\"id\":\"\",\"name\":\"tuic-in\",\"remark\":\"TUIC-v5\",\"protocol\":\"tuic\",\"enabled\":true,\"ipFamily\":\"ipv4\",\"listen\":\"0.0.0.0\",\"port\":\"${PORT}\",\"portHopping\":\"\",\"publicHost\":\"\",\"tlsDomain\":\"${SELF_CERT_ID}\",\"tlsSni\":\"self-concord.local\",\"tlsEnabled\":true,\"skipCertVerify\":true,\"alpn\":[\"h3\"],\"transport\":\"tcp\",\"wsPath\":\"\",\"grpcServiceName\":\"\",\"xhttpPath\":\"\",\"xhttpHost\":\"\",\"xhttpMode\":\"\",\"cipher\":\"\",\"password\":\"\",\"udp\":true,\"obfs\":\"none\",\"obfsPassword\":\"\",\"upMbps\":\"\",\"downMbps\":\"\",\"ignoreClientBandwidth\":false,\"masquerade\":\"\",\"congestionController\":\"bbr\",\"bbrProfile\":\"standard\",\"paddingScheme\":\"\",\"networks\":[],\"allowInsecure\":false,\"users\":[{\"username\":\"owner\",\"uuid\":\"${U_UUID}\",\"password\":\"${U_PW}\",\"flow\":\"\",\"alter_id\":0}],\"createdAt\":\"${NOW_ISO}\",\"updatedAt\":\"${NOW_ISO}\"}"
             ;;
           anytls)
             ensure_temp_self_cert
             PORT="$(pick_port 10443)"
-            PW_JSON="$(curl -fsS -X POST -H "Authorization: Bearer ${SECRET_DISPLAY}" -H "Content-Type: application/json" -d '{"length":24}' "${API_BASE}/api/crypto/password")"
+            PW_JSON="$(curl -kfsS -X POST -H "Authorization: Bearer ${SECRET_DISPLAY}" -H "Content-Type: application/json" -d '{"length":24}' "${API_BASE}/api/crypto/password")"
             U_PW="$(json_field "$PW_JSON" password)"
-            PAYLOAD="{\"id\":\"\",\"name\":\"anytls-in\",\"remark\":\"AnyTLS\",\"protocol\":\"anytls\",\"enabled\":true,\"ipFamily\":\"ipv4\",\"listen\":\"0.0.0.0\",\"port\":\"${PORT}\",\"portHopping\":\"\",\"publicHost\":\"\",\"tlsDomain\":\"self-concord.local\",\"tlsSni\":\"self-concord.local\",\"tlsEnabled\":true,\"skipCertVerify\":true,\"alpn\":[],\"transport\":\"tcp\",\"wsPath\":\"\",\"grpcServiceName\":\"\",\"xhttpPath\":\"\",\"xhttpHost\":\"\",\"xhttpMode\":\"\",\"cipher\":\"\",\"password\":\"\",\"udp\":true,\"obfs\":\"none\",\"obfsPassword\":\"\",\"upMbps\":\"\",\"downMbps\":\"\",\"ignoreClientBandwidth\":false,\"masquerade\":\"\",\"congestionController\":\"\",\"bbrProfile\":\"\",\"paddingScheme\":\"\",\"networks\":[],\"allowInsecure\":false,\"users\":[{\"username\":\"owner\",\"uuid\":\"\",\"password\":\"${U_PW}\",\"flow\":\"\",\"alter_id\":0}],\"createdAt\":\"${NOW_ISO}\",\"updatedAt\":\"${NOW_ISO}\"}"
+            PAYLOAD="{\"id\":\"\",\"name\":\"anytls-in\",\"remark\":\"AnyTLS\",\"protocol\":\"anytls\",\"enabled\":true,\"ipFamily\":\"ipv4\",\"listen\":\"0.0.0.0\",\"port\":\"${PORT}\",\"portHopping\":\"\",\"publicHost\":\"\",\"tlsDomain\":\"${SELF_CERT_ID}\",\"tlsSni\":\"self-concord.local\",\"tlsEnabled\":true,\"skipCertVerify\":true,\"alpn\":[],\"transport\":\"tcp\",\"wsPath\":\"\",\"grpcServiceName\":\"\",\"xhttpPath\":\"\",\"xhttpHost\":\"\",\"xhttpMode\":\"\",\"cipher\":\"\",\"password\":\"\",\"udp\":true,\"obfs\":\"none\",\"obfsPassword\":\"\",\"upMbps\":\"\",\"downMbps\":\"\",\"ignoreClientBandwidth\":false,\"masquerade\":\"\",\"congestionController\":\"\",\"bbrProfile\":\"\",\"paddingScheme\":\"\",\"networks\":[],\"allowInsecure\":false,\"users\":[{\"username\":\"owner\",\"uuid\":\"\",\"password\":\"${U_PW}\",\"flow\":\"\",\"alter_id\":0}],\"createdAt\":\"${NOW_ISO}\",\"updatedAt\":\"${NOW_ISO}\"}"
             ;;
           trojan)
             ensure_temp_self_cert
             PORT="$(pick_port 11443)"
-            PW_JSON="$(curl -fsS -X POST -H "Authorization: Bearer ${SECRET_DISPLAY}" -H "Content-Type: application/json" -d '{"length":24}' "${API_BASE}/api/crypto/password")"
+            PW_JSON="$(curl -kfsS -X POST -H "Authorization: Bearer ${SECRET_DISPLAY}" -H "Content-Type: application/json" -d '{"length":24}' "${API_BASE}/api/crypto/password")"
             U_PW="$(json_field "$PW_JSON" password)"
-            PAYLOAD="{\"id\":\"\",\"name\":\"trojan-in\",\"remark\":\"Trojan\",\"protocol\":\"trojan\",\"enabled\":true,\"ipFamily\":\"ipv4\",\"listen\":\"0.0.0.0\",\"port\":\"${PORT}\",\"portHopping\":\"\",\"publicHost\":\"\",\"tlsDomain\":\"self-concord.local\",\"tlsSni\":\"self-concord.local\",\"tlsEnabled\":true,\"skipCertVerify\":true,\"alpn\":[],\"transport\":\"tcp\",\"wsPath\":\"\",\"grpcServiceName\":\"\",\"xhttpPath\":\"\",\"xhttpHost\":\"\",\"xhttpMode\":\"\",\"cipher\":\"\",\"password\":\"\",\"udp\":true,\"obfs\":\"none\",\"obfsPassword\":\"\",\"upMbps\":\"\",\"downMbps\":\"\",\"ignoreClientBandwidth\":false,\"masquerade\":\"\",\"congestionController\":\"\",\"bbrProfile\":\"\",\"paddingScheme\":\"\",\"networks\":[],\"allowInsecure\":false,\"users\":[{\"username\":\"owner\",\"uuid\":\"\",\"password\":\"${U_PW}\",\"flow\":\"\",\"alter_id\":0}],\"createdAt\":\"${NOW_ISO}\",\"updatedAt\":\"${NOW_ISO}\"}"
+            PAYLOAD="{\"id\":\"\",\"name\":\"trojan-in\",\"remark\":\"Trojan\",\"protocol\":\"trojan\",\"enabled\":true,\"ipFamily\":\"ipv4\",\"listen\":\"0.0.0.0\",\"port\":\"${PORT}\",\"portHopping\":\"\",\"publicHost\":\"\",\"tlsDomain\":\"${SELF_CERT_ID}\",\"tlsSni\":\"self-concord.local\",\"tlsEnabled\":true,\"skipCertVerify\":true,\"alpn\":[],\"transport\":\"tcp\",\"wsPath\":\"\",\"grpcServiceName\":\"\",\"xhttpPath\":\"\",\"xhttpHost\":\"\",\"xhttpMode\":\"\",\"cipher\":\"\",\"password\":\"\",\"udp\":true,\"obfs\":\"none\",\"obfsPassword\":\"\",\"upMbps\":\"\",\"downMbps\":\"\",\"ignoreClientBandwidth\":false,\"masquerade\":\"\",\"congestionController\":\"\",\"bbrProfile\":\"\",\"paddingScheme\":\"\",\"networks\":[],\"allowInsecure\":false,\"users\":[{\"username\":\"owner\",\"uuid\":\"\",\"password\":\"${U_PW}\",\"flow\":\"\",\"alter_id\":0}],\"createdAt\":\"${NOW_ISO}\",\"updatedAt\":\"${NOW_ISO}\"}"
             ;;
           shadowsocks)
             PORT="$(pick_port 12443)"
-            PW_JSON="$(curl -fsS -X POST -H "Authorization: Bearer ${SECRET_DISPLAY}" -H "Content-Type: application/json" -d '{"cipher":"2022-blake3-aes-128-gcm"}' "${API_BASE}/api/crypto/password")"
+            PW_JSON="$(curl -kfsS -X POST -H "Authorization: Bearer ${SECRET_DISPLAY}" -H "Content-Type: application/json" -d '{"cipher":"2022-blake3-aes-128-gcm"}' "${API_BASE}/api/crypto/password")"
             U_PW="$(json_field "$PW_JSON" password)"
             PAYLOAD="{\"id\":\"\",\"name\":\"ss2022-in\",\"remark\":\"SS-2022\",\"protocol\":\"shadowsocks\",\"enabled\":true,\"ipFamily\":\"ipv4\",\"listen\":\"0.0.0.0\",\"port\":\"${PORT}\",\"portHopping\":\"\",\"publicHost\":\"\",\"tlsDomain\":\"\",\"tlsSni\":\"\",\"tlsEnabled\":false,\"skipCertVerify\":false,\"alpn\":[],\"transport\":\"tcp\",\"wsPath\":\"\",\"grpcServiceName\":\"\",\"xhttpPath\":\"\",\"xhttpHost\":\"\",\"xhttpMode\":\"\",\"cipher\":\"2022-blake3-aes-128-gcm\",\"password\":\"${U_PW}\",\"udp\":true,\"obfs\":\"none\",\"obfsPassword\":\"\",\"upMbps\":\"\",\"downMbps\":\"\",\"ignoreClientBandwidth\":false,\"masquerade\":\"\",\"congestionController\":\"\",\"bbrProfile\":\"\",\"paddingScheme\":\"\",\"networks\":[],\"allowInsecure\":false,\"users\":[],\"createdAt\":\"${NOW_ISO}\",\"updatedAt\":\"${NOW_ISO}\"}"
+            ;;
+          naive)
+            ensure_temp_self_cert
+            PORT="$(pick_port 13443)"
+            PW_JSON="$(curl -kfsS -X POST -H "Authorization: Bearer ${SECRET_DISPLAY}" -H "Content-Type: application/json" -d '{"length":24}' "${API_BASE}/api/crypto/password")"
+            U_PW="$(json_field "$PW_JSON" password)"
+            PAYLOAD="{\"id\":\"\",\"name\":\"naive-in\",\"remark\":\"NaiveProxy\",\"protocol\":\"naive\",\"enabled\":true,\"ipFamily\":\"ipv4\",\"listen\":\"0.0.0.0\",\"port\":\"${PORT}\",\"portHopping\":\"\",\"publicHost\":\"\",\"tlsDomain\":\"${SELF_CERT_ID}\",\"tlsSni\":\"self-concord.local\",\"tlsEnabled\":true,\"skipCertVerify\":true,\"alpn\":[],\"transport\":\"tcp\",\"wsPath\":\"\",\"grpcServiceName\":\"\",\"xhttpPath\":\"\",\"xhttpHost\":\"\",\"xhttpMode\":\"\",\"cipher\":\"\",\"password\":\"\",\"udp\":true,\"obfs\":\"none\",\"obfsPassword\":\"\",\"upMbps\":\"\",\"downMbps\":\"\",\"ignoreClientBandwidth\":false,\"masquerade\":\"\",\"congestionController\":\"\",\"bbrProfile\":\"\",\"paddingScheme\":\"\",\"networks\":[\"tcp\"],\"allowInsecure\":false,\"users\":[{\"username\":\"owner\",\"uuid\":\"\",\"password\":\"${U_PW}\",\"flow\":\"\",\"alter_id\":0}],\"createdAt\":\"${NOW_ISO}\",\"updatedAt\":\"${NOW_ISO}\"}"
             ;;
         esac
 
         if [[ -n "$PAYLOAD" ]]; then
-          if curl -fsS -X POST "${API_BASE}/api/inbounds${ALSO_V6_QS}" \
+          if curl -kfsS -X POST "${API_BASE}/api/inbounds${ALSO_V6_QS}" \
             -H "Authorization: Bearer ${SECRET_DISPLAY}" \
             -H "Content-Type: application/json" \
             -d "$PAYLOAD" >/dev/null 2>&1; then
@@ -582,7 +627,7 @@ if [[ "$NO_START" -eq 0 && "$HAS_SYSTEMD" -eq 1 ]] && systemctl is-active --quie
           fi
         fi
       done
-    else
+    elif [[ "$SKIP_DEFAULT_PROVISION" -eq 0 ]]; then
       warn "Skipping initial inbound creation (panel API not ready or secret unavailable)."
     fi
   fi
@@ -593,7 +638,7 @@ echo "========================================================================="
 ok "Concord Server installation complete!"
 PANEL_SCHEME="http"; [[ "$PANEL_TLS" != "off" ]] && PANEL_SCHEME="https"
 echo "  Panel URL   : ${PANEL_SCHEME}://${PUBLIC_IP}:${WEB_PORT}${BASE_PATH}/"
-[[ "$PANEL_TLS" == "self-signed" ]] && echo "  TLS Note    : Self-signed cert; browser will warn once — or set --tls-domain / use --tls file with a real cert."
+[[ "$PANEL_TLS" == "self-signed" ]] && echo "  TLS Note    : Self-signed HTTPS (Mode A). Always open via the pure IP URL above (NOT a domain with HSTS), accept the browser warning once, or upgrade to a formal cert via 'concord-server tls acme <domain>'."
 if [[ "$BIND_HOST" == "127.0.0.1" ]]; then
   echo "  SSH Tunnel  : ssh -N -L ${WEB_PORT}:127.0.0.1:${WEB_PORT} root@${PUBLIC_IP}"
 else
@@ -609,8 +654,8 @@ echo "  Data Dir    : ${DATA_DIR}"
 echo "  CLI Helper  : concord-server help   (tls / cert / inbound / doctor, --json for scripts & AI)"
 echo ""
 echo "  Next steps:"
-echo "    1) Open the Panel URL above and log in with the Panel Secret."
-echo "       Self-signed HTTPS shows a browser warning once — that is expected (mode A, no domain)."
+echo "    1) Open the pure-IP Panel URL above and log in with the Panel Secret."
+echo "       Self-signed HTTPS shows a browser warning once — click Advanced -> Proceed (avoid using a domain with HSTS until a formal cert is bound)."
 echo "    2) Add nodes in the Web panel, or:  concord-server inbound list"
 echo "    3) Have a domain? Upgrade to a formal cert anytime, no reinstall:"
 echo "         concord-server tls acme your.domain.com          # new cert, auto-renew (HTTP-01)"

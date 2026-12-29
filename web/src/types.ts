@@ -101,6 +101,7 @@ export interface CertInfo {
 }
 
 export interface CertView {
+  id: string;
   domain: string;
   provider: string;
   dnsProvider: string;

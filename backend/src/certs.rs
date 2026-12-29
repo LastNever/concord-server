@@ -46,6 +46,7 @@ pub struct IssueAcmeRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct UploadCertRequest {
+    #[serde(default)]
     pub domain: String,
     #[serde(rename = "certPem")]
     pub cert_pem: String,
@@ -60,6 +61,7 @@ pub struct SelfSignedRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LocalSyncCertRequest {
+    #[serde(default)]
     pub domain: String,
     /// Host path to certificate file (e.g. /data/1panel/www/sites/example.com/ssl/fullchain.pem)
     #[serde(rename = "sourceCertPath")]
@@ -97,7 +99,11 @@ impl CertManager {
         if meta.provider == "local-sync" {
             meta.auto_renew = false;
         }
-        let dir = self.domain_dir(&meta.domain);
+        let key = meta.storage_key().to_string();
+        if meta.id.trim().is_empty() {
+            meta.id = key.clone();
+        }
+        let dir = self.cert_dir(&key);
         let fullchain = dir.join("fullchain.pem");
         let privkey = dir.join("privkey.pem");
         let exists = fullchain.exists() && privkey.exists();
@@ -109,37 +115,55 @@ impl CertManager {
             None
         };
         CertView {
-            cert_path: format!("certs/{}/fullchain.pem", meta.domain),
-            key_path: format!("certs/{}/privkey.pem", meta.domain),
+            cert_path: format!("certs/{key}/fullchain.pem"),
+            key_path: format!("certs/{key}/privkey.pem"),
             meta,
             exists,
             info,
         }
     }
 
-    pub fn get(&self, domain_raw: &str) -> Result<CertView, String> {
-        let domain = sanitize_domain(domain_raw)?;
-        let meta = self
-            .store
-            .snapshot()
-            .certs
-            .into_iter()
-            .find(|c| c.domain == domain)
-            .ok_or_else(|| format!("certificate {domain} not found"))?;
+    fn find_meta(&self, key_or_domain_raw: &str) -> Result<ManagedCert, String> {
+        let query = sanitize_cert_key(key_or_domain_raw)?;
+        let certs = self.store.snapshot().certs;
+        if let Some(exact) = certs.iter().find(|c| c.storage_key() == query) {
+            return Ok(exact.clone());
+        }
+        let matches: Vec<ManagedCert> = certs.into_iter().filter(|c| c.domain == query).collect();
+        match matches.len() {
+            0 => Err(format!("certificate {query} not found")),
+            1 => Ok(matches.into_iter().next().unwrap()),
+            _ => {
+                let ids: Vec<String> = matches
+                    .iter()
+                    .map(|c| c.storage_key().to_string())
+                    .collect();
+                Err(format!(
+                    "multiple certificates match '{query}'; specify by id: {}",
+                    ids.join(", ")
+                ))
+            }
+        }
+    }
+
+    pub fn get(&self, key_or_domain_raw: &str) -> Result<CertView, String> {
+        let meta = self.find_meta(key_or_domain_raw)?;
         Ok(self.build_view(meta))
     }
 
     pub fn save_manual(&self, req: UploadCertRequest) -> Result<CertView, String> {
-        let domain = sanitize_domain(&req.domain)?;
         let info = inspect_cert_pem(req.cert_pem.as_bytes())?;
         if !req.key_pem.contains("PRIVATE KEY") {
             return Err("private key PEM does not appear to contain a PRIVATE KEY block".into());
         }
-        self.write_pair(&domain, req.cert_pem.as_bytes(), req.key_pem.as_bytes())?;
+        let domain = resolve_requested_domain(&req.domain, Some(&info))?;
+        let id = self.allocate_unique_id(&domain);
+        self.write_pair(&id, req.cert_pem.as_bytes(), req.key_pem.as_bytes())?;
 
         let now = Utc::now();
         let meta = ManagedCert {
-            domain: domain.clone(),
+            id,
+            domain,
             provider: "manual".into(),
             dns_provider: String::new(),
             auto_renew: false,
@@ -150,7 +174,7 @@ impl CertManager {
             last_renewed_at: Some(now),
             last_error: String::new(),
         };
-        self.upsert_meta(meta.clone())?;
+        self.insert_meta(meta.clone())?;
         let mut view = self.build_view(meta);
         view.info = Some(info);
         Ok(view)
@@ -158,11 +182,14 @@ impl CertManager {
 
     pub fn create_self_signed(&self, req: SelfSignedRequest) -> Result<CertView, String> {
         let domain = sanitize_domain(&req.domain)?;
-        let (cert_pem, key_pem) = generate_self_signed_cert(&domain)?;
-        self.write_pair(&domain, cert_pem.as_bytes(), key_pem.as_bytes())?;
+        let cert_cn = domain.trim_start_matches("*.");
+        let (cert_pem, key_pem) = generate_self_signed_cert(cert_cn)?;
+        let id = self.allocate_unique_id(&domain);
+        self.write_pair(&id, cert_pem.as_bytes(), key_pem.as_bytes())?;
 
         let now = Utc::now();
         let meta = ManagedCert {
+            id,
             domain,
             provider: "self-signed".into(),
             dns_provider: String::new(),
@@ -174,16 +201,15 @@ impl CertManager {
             last_renewed_at: Some(now),
             last_error: String::new(),
         };
-        self.upsert_meta(meta.clone())?;
+        self.insert_meta(meta.clone())?;
         Ok(self.build_view(meta))
     }
 
     /// Link an existing certificate pair maintained on the host (e.g. by 1Panel, Nginx, Caddy,
-    /// or Certbot). Files are atomically copied into `<concord_dir>/certs/<domain>/` as regular
+    /// or Certbot). Files are atomically copied into `<concord_dir>/certs/<id>/` as regular
     /// files so Concord can read and hot-reload them without violating symlink/containment rules,
     /// and a background watcher re-syncs whenever the source files change.
     pub fn link_local_cert(&self, req: LocalSyncCertRequest) -> Result<CertView, String> {
-        let domain = sanitize_domain(&req.domain)?;
         let src_cert = PathBuf::from(req.source_cert_path.trim());
         let src_key = PathBuf::from(req.source_key_path.trim());
         if !src_cert.is_file() {
@@ -202,10 +228,13 @@ impl CertManager {
         if !key_str.contains("PRIVATE KEY") {
             return Err("source key file does not appear to contain a PEM PRIVATE KEY".into());
         }
-        self.write_pair(&domain, &cert_bytes, &key_bytes)?;
+        let domain = resolve_requested_domain(&req.domain, Some(&info))?;
+        let id = self.allocate_unique_id(&domain);
+        self.write_pair(&id, &cert_bytes, &key_bytes)?;
 
         let now = Utc::now();
         let meta = ManagedCert {
+            id,
             domain,
             provider: "local-sync".into(),
             dns_provider: String::new(),
@@ -217,24 +246,18 @@ impl CertManager {
             last_renewed_at: Some(now),
             last_error: String::new(),
         };
-        self.upsert_meta(meta.clone())?;
+        self.insert_meta(meta.clone())?;
         let mut view = self.build_view(meta);
         view.info = Some(info);
         Ok(view)
     }
 
     /// Re-sync a local-sync certificate from its configured host paths if changed (or forced).
-    pub fn sync_local_cert(&self, domain_raw: &str, force: bool) -> Result<(CertView, bool), String> {
-        let domain = sanitize_domain(domain_raw)?;
-        let meta = self
-            .store
-            .snapshot()
-            .certs
-            .into_iter()
-            .find(|c| c.domain == domain)
-            .ok_or_else(|| format!("certificate {domain} not found"))?;
+    pub fn sync_local_cert(&self, key_or_domain_raw: &str, force: bool) -> Result<(CertView, bool), String> {
+        let meta = self.find_meta(key_or_domain_raw)?;
+        let key = meta.storage_key().to_string();
         if meta.provider != "local-sync" {
-            return Err(format!("certificate {domain} is not a local-sync certificate"));
+            return Err(format!("certificate {key} is not a local-sync certificate"));
         }
         let cert_bytes = fs::read(&meta.source_cert_path)
             .map_err(|e| format!("read {}: {e}", meta.source_cert_path))?;
@@ -242,15 +265,15 @@ impl CertManager {
             .map_err(|e| format!("read {}: {e}", meta.source_key_path))?;
         let _ = inspect_cert_pem(&cert_bytes)?;
 
-        let dir = self.domain_dir(&domain);
+        let dir = self.cert_dir(&key);
         let changed = force
             || file_sha256(&dir.join("fullchain.pem")) != Some(Sha256::digest(&cert_bytes).to_vec())
             || file_sha256(&dir.join("privkey.pem")) != Some(Sha256::digest(&key_bytes).to_vec());
 
         if changed {
-            self.write_pair(&domain, &cert_bytes, &key_bytes)?;
+            self.write_pair(&key, &cert_bytes, &key_bytes)?;
             let updated = self.store.update(|d| {
-                if let Some(c) = d.certs.iter_mut().find(|c| c.domain == domain) {
+                if let Some(c) = d.certs.iter_mut().find(|c| c.storage_key() == key) {
                     c.last_renewed_at = Some(Utc::now());
                     c.last_error.clear();
                     return Ok(c.clone());
@@ -315,6 +338,9 @@ impl CertManager {
             }
             "acme-dns".to_string()
         } else {
+            if domain.starts_with("*.") {
+                return Err("wildcard certificates require DNS-01 mode (acme-dns)".into());
+            }
             issue.arg("--standalone");
             "acme-http".to_string()
         };
@@ -338,11 +364,13 @@ impl CertManager {
             }
         }
 
-        // Install cert as real regular files inside concord_dir/certs/<domain>/
-        self.install_from_acme(&acme_bin, &domain).await?;
+        // Install cert as real regular files inside concord_dir/certs/<id>/
+        let id = self.allocate_unique_id(&domain);
+        self.install_from_acme(&acme_bin, &domain, &id).await?;
 
         let now = Utc::now();
         let meta = ManagedCert {
+            id,
             domain,
             provider,
             dns_provider: req.dns_provider,
@@ -354,23 +382,16 @@ impl CertManager {
             last_renewed_at: Some(now),
             last_error: String::new(),
         };
-        self.upsert_meta(meta.clone())?;
+        self.insert_meta(meta.clone())?;
         Ok(self.build_view(meta))
     }
 
-    pub async fn renew(&self, domain_raw: &str) -> Result<CertView, String> {
-        let domain = sanitize_domain(domain_raw)?;
-        if let Some(meta) = self
-            .store
-            .snapshot()
-            .certs
-            .into_iter()
-            .find(|c| c.domain == domain)
-        {
-            if meta.provider == "local-sync" {
-                let (view, _) = self.sync_local_cert(&domain, true)?;
-                return Ok(view);
-            }
+    pub async fn renew(&self, key_or_domain_raw: &str) -> Result<CertView, String> {
+        let meta = self.find_meta(key_or_domain_raw)?;
+        let key = meta.storage_key().to_string();
+        if meta.provider == "local-sync" {
+            let (view, _) = self.sync_local_cert(&key, true)?;
+            return Ok(view);
         }
         let acme_bin = find_acme_sh()
             .ok_or_else(|| "acme.sh is not installed on this server".to_string())?;
@@ -378,7 +399,7 @@ impl CertManager {
         let mut cmd = Command::new(&acme_bin);
         cmd.arg("--renew")
             .arg("-d")
-            .arg(&domain)
+            .arg(&meta.domain)
             .arg("--ecc")
             .arg("--force")
             .stdout(Stdio::piped())
@@ -396,7 +417,7 @@ impl CertManager {
                 String::from_utf8_lossy(&out.stdout).trim()
             );
             let _ = self.store.update(|d| {
-                if let Some(c) = d.certs.iter_mut().find(|c| c.domain == domain) {
+                if let Some(c) = d.certs.iter_mut().find(|c| c.storage_key() == key) {
                     c.last_error = err_msg.clone();
                 }
                 Ok(())
@@ -404,31 +425,38 @@ impl CertManager {
             return Err(format!("acme.sh renew failed: {err_msg}"));
         }
 
-        self.install_from_acme(&acme_bin, &domain).await?;
+        self.install_from_acme(&acme_bin, &meta.domain, &key).await?;
 
         let updated = self.store.update(|d| {
-            if let Some(c) = d.certs.iter_mut().find(|c| c.domain == domain) {
+            if let Some(c) = d.certs.iter_mut().find(|c| c.storage_key() == key) {
                 c.last_renewed_at = Some(Utc::now());
                 c.last_error.clear();
                 return Ok(c.clone());
             }
-            Err(format!("certificate {domain} not found in store"))
+            Err(format!("certificate {key} not found in store"))
         })?;
 
         Ok(self.build_view(updated))
     }
 
-    pub fn delete(&self, domain_raw: &str) -> Result<(), String> {
-        let domain = sanitize_domain(domain_raw)?;
-        let dir = self.domain_dir(&domain);
+    pub fn delete(&self, key_or_domain_raw: &str) -> Result<(), String> {
+        let meta = self.find_meta(key_or_domain_raw)?;
+        let key = meta.storage_key().to_string();
+        let dir = self.cert_dir(&key);
         if dir.exists() {
             let _ = fs::remove_dir_all(&dir);
         }
         self.store.update(|d| {
-            d.certs.retain(|c| c.domain != domain);
-            if d.settings.applied_cert_domain == domain {
+            d.certs.retain(|c| c.storage_key() != key);
+            if d.settings.applied_cert_domain == key {
                 d.settings.applied_cert_domain.clear();
                 d.settings.applied_domain.clear();
+            }
+            if d.settings.panel_tls_domain == key {
+                d.settings.panel_tls_domain.clear();
+                if d.settings.panel_tls_mode == "cert" {
+                    d.settings.panel_tls_mode.clear();
+                }
             }
             Ok(())
         })
@@ -449,16 +477,17 @@ impl CertManager {
                 let views = mgr.list();
 
                 for v in &views {
+                    let key = v.meta.storage_key();
                     if v.meta.provider == "local-sync" {
-                        match mgr.sync_local_cert(&v.meta.domain, false) {
+                        match mgr.sync_local_cert(key, false) {
                             Ok((_, true)) => {
                                 info!(
-                                    "Synced updated local certificate for {} into Concord home dir.",
-                                    v.meta.domain
+                                    "Synced updated local certificate for {} ({}) into Concord home dir.",
+                                    v.meta.domain, key
                                 );
                             }
                             Ok((_, false)) => {}
-                            Err(e) => warn!("Local cert sync failed for {}: {e}", v.meta.domain),
+                            Err(e) => warn!("Local cert sync failed for {} ({}): {e}", v.meta.domain, key),
                         }
                     }
                 }
@@ -474,13 +503,14 @@ impl CertManager {
                             None => true,
                         };
                         if needs_renew {
-                            info!("Auto-renewing ACME certificate for {}...", v.meta.domain);
-                            if let Err(e) = mgr.renew(&v.meta.domain).await {
-                                warn!("Auto-renew failed for {}: {e}", v.meta.domain);
+                            let key = v.meta.storage_key();
+                            info!("Auto-renewing ACME certificate for {} ({})...", v.meta.domain, key);
+                            if let Err(e) = mgr.renew(key).await {
+                                warn!("Auto-renew failed for {} ({}): {e}", v.meta.domain, key);
                             } else {
                                 info!(
-                                    "Certificate {} renewed and atomically installed into Concord home dir.",
-                                    v.meta.domain
+                                    "Certificate {} ({}) renewed and atomically installed into Concord home dir.",
+                                    v.meta.domain, key
                                 );
                             }
                         }
@@ -490,8 +520,8 @@ impl CertManager {
         });
     }
 
-    async fn install_from_acme(&self, acme_bin: &Path, domain: &str) -> Result<(), String> {
-        let dir = self.domain_dir(domain);
+    async fn install_from_acme(&self, acme_bin: &Path, domain: &str, key: &str) -> Result<(), String> {
+        let dir = self.cert_dir(key);
         fs::create_dir_all(&dir).map_err(|e| format!("create cert domain dir: {e}"))?;
 
         let tmp_cert = dir.join("fullchain.pem.new");
@@ -534,8 +564,8 @@ impl CertManager {
         Ok(())
     }
 
-    fn write_pair(&self, domain: &str, cert_pem: &[u8], key_pem: &[u8]) -> Result<(), String> {
-        let dir = self.domain_dir(domain);
+    fn write_pair(&self, key: &str, cert_pem: &[u8], key_pem: &[u8]) -> Result<(), String> {
+        let dir = self.cert_dir(key);
         fs::create_dir_all(&dir).map_err(|e| format!("create domain cert dir: {e}"))?;
         let cert_tmp = dir.join("fullchain.pem.tmp");
         let key_tmp = dir.join("privkey.pem.tmp");
@@ -554,19 +584,62 @@ impl CertManager {
         Ok(())
     }
 
-    fn upsert_meta(&self, meta: ManagedCert) -> Result<(), String> {
-        self.store.update(|d| {
-            if let Some(existing) = d.certs.iter_mut().find(|c| c.domain == meta.domain) {
-                *existing = meta;
-            } else {
-                d.certs.push(meta);
+    fn allocate_unique_id(&self, domain: &str) -> String {
+        let base = cert_dir_slug(domain);
+        let snap = self.store.snapshot();
+        let taken = |cand: &str| snap.certs.iter().any(|c| c.storage_key() == cand);
+        if !taken(&base) {
+            return base;
+        }
+        for idx in 2..10000 {
+            let cand = format!("{base}-{idx}");
+            if !taken(&cand) {
+                return cand;
             }
+        }
+        format!("{base}-{}", crate::store::new_id())
+    }
+
+    fn insert_meta(&self, meta: ManagedCert) -> Result<(), String> {
+        self.store.update(|d| {
+            d.certs.push(meta);
             Ok(())
         })
     }
 
-    fn domain_dir(&self, domain: &str) -> PathBuf {
-        self.certs_dir.join(domain)
+    fn cert_dir(&self, key: &str) -> PathBuf {
+        self.certs_dir.join(key)
+    }
+}
+
+fn resolve_requested_domain(raw: &str, info: Option<&CertInfo>) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() {
+        return sanitize_domain(trimmed);
+    }
+    if let Some(ci) = info {
+        if ci.is_wildcard && !ci.wildcard_base.is_empty() {
+            return sanitize_domain(&format!("*.{}", ci.wildcard_base));
+        }
+        if let Some(san) = ci.sans.iter().map(|s| s.trim()).find(|s| !s.is_empty()) {
+            if let Ok(d) = sanitize_domain(san) {
+                return Ok(d);
+            }
+        }
+        if !ci.subject.trim().is_empty() {
+            if let Ok(d) = sanitize_domain(&ci.subject) {
+                return Ok(d);
+            }
+        }
+    }
+    Err("domain is required".into())
+}
+
+pub fn cert_dir_slug(domain: &str) -> String {
+    if let Some(rest) = domain.strip_prefix("*.") {
+        format!("wildcard.{rest}")
+    } else {
+        domain.to_string()
     }
 }
 
@@ -611,7 +684,7 @@ pub fn resolve_apply_domain(cert: &CertView, prefix: &str) -> Result<String, Str
             return Ok(san);
         }
     }
-    Ok(cert.meta.domain.clone())
+    Ok(cert.meta.domain.trim_start_matches("*.").to_string())
 }
 
 pub fn sanitize_domain(raw: &str) -> Result<String, String> {
@@ -626,13 +699,21 @@ pub fn sanitize_domain(raw: &str) -> Result<String, String> {
     {
         return Err("domain contains illegal path characters".into());
     }
-    let valid = trimmed
+    let body = trimmed.strip_prefix("*.").unwrap_or(&trimmed);
+    if body.is_empty() {
+        return Err("invalid wildcard domain".into());
+    }
+    let valid = body
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
     if !valid {
         return Err("domain contains unsupported characters".into());
     }
     Ok(trimmed)
+}
+
+pub fn sanitize_cert_key(raw: &str) -> Result<String, String> {
+    sanitize_domain(raw)
 }
 
 fn find_acme_sh() -> Option<PathBuf> {
@@ -670,6 +751,7 @@ mod tests {
         let now = Utc::now();
         let wc_view = CertView {
             meta: ManagedCert {
+                id: "example.com".into(),
                 domain: "example.com".into(),
                 provider: "local-sync".into(),
                 dns_provider: String::new(),
@@ -705,5 +787,56 @@ mod tests {
             resolve_apply_domain(&wc_view, "JP-01").unwrap(),
             "jp-01.example.com"
         );
+    }
+
+    #[test]
+    fn test_multiple_certs_do_not_overwrite() {
+        let tmp = std::env::temp_dir().join(format!("concord-cert-test-{}", crate::store::new_id()));
+        let state_dir = tmp.join("state");
+        let certs_dir = tmp.join("certs");
+        let store = Arc::new(Store::new(state_dir).unwrap());
+        let mgr = CertManager::new(certs_dir.clone(), store).unwrap();
+
+        let c1 = mgr
+            .create_self_signed(SelfSignedRequest {
+                domain: "example.com".into(),
+            })
+            .unwrap();
+        let c2 = mgr
+            .create_self_signed(SelfSignedRequest {
+                domain: "example.com".into(),
+            })
+            .unwrap();
+        let c3 = mgr
+            .create_self_signed(SelfSignedRequest {
+                domain: "*.example.com".into(),
+            })
+            .unwrap();
+
+        assert_eq!(c1.meta.id, "example.com");
+        assert_eq!(c2.meta.id, "example.com-2");
+        assert_eq!(c3.meta.id, "wildcard.example.com");
+        assert_eq!(c3.meta.domain, "*.example.com");
+
+        let all = mgr.list();
+        assert_eq!(all.len(), 3);
+        assert!(certs_dir.join("example.com/fullchain.pem").is_file());
+        assert!(certs_dir.join("example.com-2/fullchain.pem").is_file());
+        assert!(certs_dir.join("wildcard.example.com/fullchain.pem").is_file());
+
+        // Ambiguous lookup by duplicate domain errors cleanly with available IDs
+        assert!(mgr.get("example.com-2").is_ok());
+        assert!(mgr.get("wildcard.example.com").is_ok());
+
+        // Deleting one does not affect the others
+        mgr.delete("example.com").unwrap();
+        assert_eq!(mgr.list().len(), 2);
+        assert!(certs_dir.join("example.com-2/fullchain.pem").is_file());
+
+        // Now "example.com" resolves uniquely to the remaining cert
+        let found = mgr.get("example.com").unwrap();
+        assert_eq!(found.meta.id, "example.com-2");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -609,13 +609,14 @@ async fn apply_cert(
     };
     let is_self_signed = cert.info.as_ref().is_some_and(|i| i.is_self_signed);
 
+    let cert_key = cert.meta.storage_key().to_string();
     let want_panel = req.panel && state.panel_tls_effective_mode != "off";
     let (settings, updated_inbounds) = match state.store.update(|d| {
         if want_panel {
             d.settings.panel_tls_mode = "cert".to_string();
-            d.settings.panel_tls_domain = cert.meta.domain.clone();
+            d.settings.panel_tls_domain = cert_key.clone();
         }
-        d.settings.applied_cert_domain = cert.meta.domain.clone();
+        d.settings.applied_cert_domain = cert_key.clone();
         d.settings.applied_domain = target_domain.clone();
         d.settings.public_host = target_domain.clone();
 
@@ -624,7 +625,7 @@ async fn apply_cert(
         for inb in &mut d.inbounds {
             if apply_cert_fields_to_inbound(
                 inb,
-                &cert.meta.domain,
+                &cert_key,
                 &target_domain,
                 is_self_signed,
             ) {
@@ -641,7 +642,7 @@ async fn apply_cert(
     let mut panel_switched = false;
     if want_panel {
         if let Some(tls) = &state.panel_tls_config {
-            let dir = state.cfg.certs_dir.join(&cert.meta.domain);
+            let dir = state.cfg.certs_dir.join(&cert_key);
             let (cp, kp) = (dir.join("fullchain.pem"), dir.join("privkey.pem"));
             if tls.reload_from_pem_file(&cp, &kp).await.is_ok() {
                 *state.panel_tls_paths.lock().unwrap() = Some((cp, kp));
@@ -801,9 +802,17 @@ async fn update_panel_tls(
     if mode == "cert" && req.domain.trim().is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "cert mode requires domain");
     }
+    let resolved_cert_key = if mode == "cert" {
+        match state.certs.get(&req.domain) {
+            Ok(v) => v.meta.storage_key().to_string(),
+            Err(e) => return err_json(StatusCode::NOT_FOUND, &e),
+        }
+    } else {
+        String::new()
+    };
     if let Err(e) = state.store.update(|d| {
         d.settings.panel_tls_mode = mode.clone();
-        d.settings.panel_tls_domain = req.domain.trim().to_string();
+        d.settings.panel_tls_domain = resolved_cert_key.clone();
         Ok(())
     }) {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, &e);
@@ -813,7 +822,7 @@ async fn update_panel_tls(
     let mut needs_restart = false;
     if mode == "cert" {
         if let Some(tls) = &state.panel_tls_config {
-            let dir = state.cfg.certs_dir.join(req.domain.trim());
+            let dir = state.cfg.certs_dir.join(&resolved_cert_key);
             let (cp, kp) = (dir.join("fullchain.pem"), dir.join("privkey.pem"));
             if tls.reload_from_pem_file(&cp, &kp).await.is_ok() {
                 *state.panel_tls_paths.lock().unwrap() = Some((cp, kp));

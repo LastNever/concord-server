@@ -70,7 +70,7 @@ jobs:
           docker run -d --name cs-ci -p 12053:2053 -e CONCORD_NO_AUTH=true -e CONCORD_SERVER_PATH=/ci-panel concord-server:ci-test
           trap "docker logs cs-ci; docker rm -f cs-ci" EXIT
           for i in $(seq 1 20); do
-            if curl -fsS http://127.0.0.1:12053/ci-panel/api/core/status | grep -q '"running":true'; then
+            if curl -kfsS https://127.0.0.1:12053/ci-panel/api/core/status | grep -q '"running":true'; then
               echo "Concord Server panel and Concord core are both healthy and running!"
               exit 0
             fi

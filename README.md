@@ -1,8 +1,8 @@
 <div align="center">
   <img src="docs/logo.svg" alt="concord-server" width="460" />
 
-  <p><strong>轻量、省心、开箱即用的个人代理服务端与 Web 管理面板</strong></p>
-  <p>纯 Rust 架构（核心 <a href="https://github.com/concord-net/concord">Concord</a> + 独立面板）· 空闲内存仅约 <strong>25 MiB</strong> · 512MB 小内存 VPS 轻松长跑</p>
+  <p><strong>基于 Concord 的轻量级个人 Rust 代理服务端与 Web 管理面板</strong></p>
+  <p>Rust 代理核心 <a href="https://github.com/concord-net/concord">concord-net/concord</a> (musl + jemalloc) · Rust 单二进制控制面 <code>concord-serverd</code> · 现代 Web UI</p>
 
   <p>
     <a href="https://github.com/LastNever/concord-server/actions/workflows/ci.yml">
@@ -24,163 +24,154 @@
   <p>
     <strong>简体中文</strong> · <a href="README_EN.md">English</a> · 配套客户端：<a href="https://github.com/LastNever/concord-client">concord-client</a>
   </p>
-
-  <br />
-  <img src="docs/screenshots/dashboard.png" alt="Concord Server 仪表盘" width="960" />
 </div>
 
 ---
 
-## 一条命令，装完就能用
+## 一键安装（Linux systemd，推荐）
 
-零 Docker、不提问、免折腾。一条命令直接拥有完整代理服务端和现代 Web 管理面板：
+**一条命令装好就能用，不提问、不配置。** 默认自签 HTTPS（无域名也能加密访问）、随机隐藏路径、20 位随机密码、自动放行防火墙；装完直接打印面板链接和下一步指引。详细配置之后在 Web 面板或 CLI 里改，不用重装：
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/LastNever/concord-server/main/scripts/install.sh | \
-  sudo bash -s -- --acme
-```
-
-首次安装会自动为你准备好一切：
-
-- **即刻开连**：默认预建 6 个常用节点（VLESS Reality / Hysteria2 / TUIC v5 / AnyTLS / Shadowsocks 2022 / NaiveProxy）*
-- **默认加速**：自动开启 BBR + fq 与 QUIC UDP 缓冲区调优（按内存自动设安全上限）
-- **安全就绪**：自动生成随机隐藏路径与 20 位强密码，自动放行本机防火墙，默认启用 HTTPS
-- **有无域名都省心**：加 `--acme` 会自动安装 `acme.sh` 与 `socat` 并放行本机防火墙 `TCP 80`；无域名且 80 端口公网可达时自动尝试申请免费 **Let's Encrypt 纯 IP 正式证书**，直接浏览器绿锁 + 加密在线订阅，否则自动回退自签 HTTPS
-
-> \* 若当前 Concord 核心版本暂未发布某协议支持（如 NaiveProxy），安装脚本会自动将其设为停用，不影响其他节点；后续在面板一键更新核心即可启用。
->
-> **云主机提示**：安装脚本会自动配置本机 `ufw` / `firewalld` / `iptables`；若使用 **甲骨文 OCI、阿里云、腾讯云、AWS**，请在云控制台的安全组 / 安全列表中同步放行面板端口（默认 `TCP 2053`）与节点端口（如需申请纯 IP 证书，同时放行 `TCP 80`）。
-
-自定义端口、隐藏路径、密码（512MB 小内存机器可加 `--swap` 自动补 512MB Swap）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/LastNever/concord-server/main/scripts/install.sh | \
-  sudo bash -s -- --port 2053 --path /my-panel --secret "your-strong-password" --swap --acme
+  sudo bash -s -- --bbr --acme
 ```
 
-重复运行安装脚本即可平滑升级，自动保留已有端口、路径、密码、节点和证书。
+自定义端口、隐藏路径与密码（512MB 小内存机器可额外加 `--swap` 自动补 512MB Swap）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LastNever/concord-server/main/scripts/install.sh | \
+  sudo bash -s -- --port 2053 --path /my-panel --secret "your-strong-password" --bbr --swap --acme
+```
+
+> **云主机提示**：安装脚本会自动配置本机 `ufw` / `firewalld` / `iptables`；如果你使用的是 **甲骨文 OCI、阿里云、腾讯云、AWS** 等云服务商，请在云控制台的安全列表 / 安全组中同步放行面板端口（默认 `TCP 2053`）及后续创建的节点端口。
+> 如希望面板完全不暴露公网、仅走反代或 SSH 隧道，可在安装时加 `--bind 127.0.0.1`。
+
+### 面板 HTTPS 四种模式（装完随时切换，不用重装）
+
+| 模式 | 场景 | 怎么开 |
+| --- | --- | --- |
+| **A 自签**（默认） | 没有域名，IP 直连 | 装好就是，浏览器警告一次 |
+| **B 已有证书** | 1Panel/Nginx 已有正式证书、泛域名证书 | `concord-server cert link 域名 --cert /path/fullchain.pem --key /path/privkey.pem` 后 `cert apply 域名` |
+| **C 新申请** | 有域名、小机器（如搬瓦工） | `concord-server tls acme 你的域名`（默认 HTTP-01 自动续签；`--dns cloudflare --dns-env CF_Token=...` 走 DNS-01） |
+| **D 反代** | 已有 1Panel/Nginx/Caddy 反代面板 | `concord-server tls off`（节点证书不受影响，照常一键应用） |
+
+一键应用证书默认同时切换面板 HTTPS；证书续期/同步后面板 60 秒内热重载，不重启、不断连。
+反代只代理面板与订阅的 HTTP，节点（Hysteria2/TUIC 等 UDP、Trojan/VLESS 等 TCP+TLS）由核心直接终止 TLS，与反代无关。
+
+### CLI（人 + AI 都能用）
+
+```bash
+concord-server info --json        # 面板地址/模式/证书到期/节点数
+concord-server doctor --json      # 自检
+concord-server tls status         # 面板 HTTPS 当前模式
+concord-server cert list          # 证书列表
+concord-server inbound list       # 节点列表
+concord-server help               # 全部命令（多数支持 --json，退出码明确）
+```
 
 ---
 
-## 为什么选 Concord Server？
+## 简介与资源对比
 
-大多数面板为多租户计费场景设计，装在小 VPS 上既臃肿又吃内存。**Concord Server** 专注于个人自用——保留 3x-ui 顺手的操作体验，砍掉冗余功能，从控制面板到代理核心全部使用 Rust 打造，开箱即用、安静稳定。
+`concord-server` 面向个人自用场景，参考 3x-ui 的常用工作流，但去除了多租户计费等冗余模块，控制面与代理核心全部使用 Rust 编写。在 ARM64 Ubuntu 24.04 实测空闲常驻内存仅约 **25 MiB**（面板 `3.5 MiB` + Concord 核心 `21.5 MiB`），在 512MB 内存的轻量 VPS 上也能轻松长期运行。
 
 | 对比项 | 3x-ui + Xray / sing-box | **Concord Server** |
 | --- | --- | --- |
-| 实测空闲内存（ARM64 Ubuntu 24.04） | ~90 – 180 MiB | **~25 MiB** |
-| 技术栈 | Go + Go | **Rust + Rust（无 GC 停顿）** |
-| 系统兼容 | 视宿主机 glibc 版本而定 | 开箱通用（Debian 11–13 / Ubuntu 20–24 / Alpine / Rocky） |
-| 升级体验 | 通常需整体更新或重拉镜像 | **面板与核心分离，一键热升级，失败自动回滚** |
-| 配置备份 | SQLite 数据库 | 轻量 JSON，一键导出 / 恢复 |
+| 控制面 / 核心 | Go + Go | **Rust + Rust（无 GC 停顿）** |
+| 实测空闲内存 (RSS) | ~90 – 180 MiB | **~25 MiB** (`musl + jemalloc`) |
+| 状态存储 | SQLite | 原子 JSON 文件（支持一键备份/恢复） |
+| 发行版兼容 | 视宿主机 glibc 而定 | 自包含 musl 运行时（Debian 11–13 / Ubuntu 20–24 / Alpine / Rocky 通用） |
+| 核心升级 | 通常需更新整套面板或重拉镜像 | **核心持久化在 `data/bin/`，支持面板内定时自动更新或手动 SHA256 校验热升级** |
 
 ---
 
-## 核心亮点
+## 主要功能
 
-- **主流协议齐备，开箱即连**
-  支持 **VLESS + Reality**（Vision / XHTTP / WS / gRPC）、**Hysteria2**（混淆 / 伪装 / UDP 端口跳跃）、**TUIC v5**、**AnyTLS**、**Trojan**、**Shadowsocks 2022**（+ ShadowTLS v3）、**VMess**、**NaiveProxy**。创建节点时可一键配对生成同协议 IPv6 节点。
-- **自动防火墙与网络调优**
-  新增/启用节点自动放行对应 TCP/UDP 端口及端口跳跃规则，删除/停用自动回收；面板内置 **BBR + QUIC** 一键开关，随时查看状态。
-- **证书一键切换，全站同步**
-  支持同时管理**多张证书**，添加新证书不会覆盖旧证书。在面板选中任意一张点击「一键应用」，自动同步面板 HTTPS、订阅域名与所有 TLS 节点，续期后自动热重载不断连。
-- **省心自动更新**
-  面板与 Concord 核心相互独立，原生安装默认开启面板自动更新，核心也可开启定时自动更新或手动一键热升级（全程 SHA256 校验，预检失败自动回滚）。
-- **干净的出口分流**
-  默认屏蔽私网回环（防 SSRF）与 SMTP 发信端口（25/465/587），可轻松接入上游 SOCKS5/HTTP 代理（如本机 Cloudflare WARP）按域名解锁分流。
-- **丝滑的客户端导入**
-  单节点自带二维码、分享链接与 YAML 片段；提供独立订阅地址 `/sub/<token>`，直连 [`concord-client`](https://github.com/LastNever/concord-client) / FlClash / Mihomo 或 v2rayN / Shadowrocket。无域名且未开放 80 端口时，也可一键下载 YAML、复制全部节点链接，或按需开启同端口 HTTP 订阅兜底（仅放行 `/sub/`，面板登录与管理接口仍强制 HTTPS）。
-
----
-
-## 界面预览
-
-| 入站节点管理（一键模板 · 二维码 · 防火墙同步） | 多证书管理（纯 IP / 域名 / 本机同步 · 一键应用） |
-| :---: | :---: |
-| <img src="docs/screenshots/inbounds.png" alt="入站节点管理" /> | <img src="docs/screenshots/certs.png" alt="证书与续期管理" /> |
+- **多协议入站与 IPv6 双节点**：支持 **VLESS + Reality (Vision / XHTTP / WS / gRPC)**、**Hysteria2 (QUIC / Obfs / Masquerade / 端口跳跃)**、**TUIC v5**、**AnyTLS**、**Trojan**、**Shadowsocks 2022 (+ ShadowTLS v3)**、**VMess**、**NaiveProxy**。一键安装时可直接交互选择初始化协议与是否统一启用 IPv6（或稍后在面板添加）；面板新增节点也支持勾选同时创建同协议 IPv6 节点。
+- **自动防火墙管理**：添加/启用节点时自动在宿主机防火墙（`ufw` / `firewalld` / `iptables`）放行对应 TCP/UDP 端口及 UDP 端口跳跃 NAT 规则；删除/停用节点时自动关闭不再被占用的端口，并提醒同步调整上游云平台安全组。
+- **TLS 证书管理与一键应用**：
+  - 分为「已有证书」与「添加证书」双标签：支持关联本机已有证书目录（1Panel / Nginx / Caddy / Certbot，仅后台同步文件，不执行自动续期）、ACME DNS-01 / HTTP-01 自动续期、ECDSA 自签与手动导入。
+  - 支持**一键应用证书域名**：自动填入面板公网域名、订阅链接及所有需要证书的节点（泛域名证书可指定子域名前缀），并锁定各处域名避免误改。
+- **核心与面板解耦 & 自动更新**：
+  - 原生 systemd 部署**默认开启面板自动更新**（SHA256 校验 + 自动重启），可在设置页随时开关或调整周期。
+  - Concord 核心持久化在 `<data_dir>/bin/`，支持开启核心后台自动更新或手动一键热升级（SHA256 校验 + `concord -t` 预检 + 启动失败自动回滚）。
+- **网络加速与出口规则**：
+  - 支持一键启用 **TCP BBR + fq + QUIC UDP 缓冲区调优**（按内存自动设定安全上限）。
+  - 支持默认屏蔽私网回环（防 SSRF）与 SMTP 发信端口（25/465/587），并可配置上游 SOCKS5/HTTP 代理（如本机 Cloudflare WARP）按域名分流。
+- **客户端分享与订阅**：
+  - 单节点提供本地生成的 SVG 二维码、标准分享 URI 和 Clash / Concord YAML 片段。
+  - 提供独立订阅地址 `/sub/<随机Token>`，可直接导入 [`concord-client`](https://github.com/LastNever/concord-client) / FlClash / Mihomo（默认 YAML）或 v2rayN / Shadowrocket（`?format=uri`）。
 
 ---
 
-## 证书一键切换（装完随时换，无需重装）
+## 系统架构
 
-不需要折腾复杂配置，按你的实际情况选一张证书点「一键应用」，面板 HTTPS 与节点证书就全部同步完成：
+```mermaid
+flowchart LR
+    Admin["浏览器 Web UI"] -->|HTTP / HTTPS :2053<br/>隐藏路径 + 密码登录| Panel["concord-serverd (~3.5 MiB)<br/>静态 Rust 控制面"]
+    Client["concord-client / FlClash / 手机"] -->|VLESS Reality / Hy2 / TUIC<br/>AnyTLS / SS-2022 / Trojan| Core["concord-core (~21.5 MiB)<br/>musl + jemalloc"]
+    Client -.->|GET /sub/&lt;token&gt;| Panel
 
-| 你的情况 | 推荐证书 | 一键切换 |
-| --- | --- | --- |
-| **无域名 · 80 端口可用（推荐）** | Let's Encrypt 纯 IP 正式证书 | 装机加 `--acme` 自动尝试，或执行 `concord-server tls ip`（浏览器绿锁 + 加密在线订阅，约 6 天自动续期） |
-| **无域名 · 80 端口不可用** | 自签证书（默认兜底） | 装好即用，密码不裸奔；用下载 YAML / 复制链接导入，或按需开启 HTTP 订阅 |
-| **已有正式证书 / 泛域名证书** | 本机已有证书同步 | 关联 1Panel / Nginx 等已有证书目录（外部续期自动同步），在面板一键应用 |
-| **有域名 · 想新申请证书** | ACME 域名证书 | `concord-server tls acme 你的域名`（支持 HTTP-01 / DNS-01 自动续期） |
-
----
-
-## 常用命令行
-
-安装完成后，随时使用 `concord-server` 管理服务、证书与节点（多数命令支持 `--json` 输出）：
-
-```bash
-concord-server info           # 查看面板地址、证书状态与登录信息
-concord-server doctor         # 一键自检服务、面板与核心状态
-concord-server tls ip         # 无域名一键申请 Let's Encrypt 纯 IP 正式证书
-concord-server tls acme 域名  # 有域名一键申请证书并自动续期
-concord-server cert list      # 查看所有已管理证书
-concord-server inbound list   # 查看所有节点
-concord-server reset-secret   # 重置面板登录密码
-concord-server upgrade-core   # 原地升级 Concord 核心
-concord-server upgrade        # 升级面板
-concord-server logs           # 查看实时日志
-concord-server uninstall      # 卸载程序（保留数据，加 --purge 彻底清除）
-```
-
-### 卸载
-
-按需**二选一**执行（卸载会同时移除 `concord-server` 命令本身；若要连同数据一起清理，请直接加 `--purge`）：
-
-```bash
-# 仅卸载程序与 systemd 服务（保留 /var/lib/concord-server 中的节点、配置与证书）
-sudo concord-server uninstall
-
-# 或：彻底卸载并清除所有配置、节点数据、证书与内核调优配置
-sudo concord-server uninstall --purge
-```
-
-如果本机未安装命令行助手，也可以直接远程执行卸载脚本：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/LastNever/concord-server/main/scripts/uninstall.sh | \
-  sudo bash -s -- --purge
+    subgraph Host["Linux VPS (systemd 或 Docker)"]
+        Panel -->|embedded SPA| UI["React Web UI"]
+        Panel -->|"concord -t 预检<br/>REST 热重载"| Core
+        Panel -->|"ACME 续签 / 本机目录同步"| Certs[("data/concord/certs/")]
+        Core --- Certs
+        Panel <--> Bin[("data/bin/<br/>持久化核心")]
+        Panel <--> State[("data/state/store.json")]
+    end
 ```
 
 ---
 
-<details>
-<summary><strong>展开查看完整安装参数与 Docker 部署</strong></summary>
+## 安装参数与常用 CLI
 
 ### 安装脚本参数
 
 | 参数 | 说明 | 默认值 |
 | --- | --- | --- |
-| `--port <PORT>` | 面板监听端口（首次安装被占用时自动随机回退） | `2053` |
-| `--bind <IP>` | 面板监听地址 | `0.0.0.0` |
+| `--port <PORT>` | 面板监听端口 | `2053` |
+| `--bind <IP>` | 面板监听地址（公网可直达用 `0.0.0.0`，仅反代/隧道用 `127.0.0.1`） | `0.0.0.0` |
 | `--path <PATH>` | 自定义面板访问路径（如 `/my-panel`） | 首次安装自动生成 10 位随机路径 |
 | `--no-path` | 使用根路径 `/` | 关闭 |
 | `--secret <SECRET>` | 自定义面板登录密码 | 自动生成 20 位随机密码 |
-| `--data-dir <DIR>` | 数据、证书与核心持久化目录 | `/var/lib/concord-server` |
-| `--bbr` / `--no-bbr` | 开启 / 跳过 BBR + fq + QUIC UDP 缓冲区调优 | 默认开启 |
+| `--data-dir <DIR>` | 数据、证书与持久化核心目录 | `/var/lib/concord-server` |
+| `--bbr` | 开启 BBR + fq + QUIC UDP 缓冲区调优 | 关闭 |
 | `--swap` | 无 Swap 时自动创建 512MB `/swapfile` | 关闭 |
-| `--acme` | 安装 `acme.sh` 与 `socat`，自动放行本机防火墙 `TCP 80`（新装且 80 可达时自动尝试纯 IP 证书） | 关闭 |
-| `--tls <MODE>` | 面板 HTTPS：`self-signed`（自签）、`file`（自备 PEM）、`cert`（使用已管理证书） | 首次安装 `self-signed`，升级保留 |
-| `--tls-domain <DOMAIN>` | 自签证书域名（可选） | 无 |
-| `--tls-cert <PATH>` / `--tls-key <PATH>` | `--tls file` 时的证书与私钥路径 | 无 |
-| `--protocols <LIST>` | 预创建节点协议（如 `vless,hysteria2,tuic,anytls,shadowsocks,naive` 或 `none`） | 上述 6 个常用协议 |
-| `--enable-ipv6` / `--no-ipv6` | 是否为预创建协议同时创建配对 IPv6 节点 | `--no-ipv6` |
-| `--version <TAG>` | 指定安装版本 | `latest` |
+| `--tls <MODE>` | 面板原生 HTTPS：`self-signed`（自动生成自签证书）、`file`（自备证书）、`off`（明文 HTTP，走反代时用） | 首次安装 `self-signed`，升级保留原设置 |
+| `--tls-domain <DOMAIN>` | 自签证书域名（可选，没有域名用 IP 访问也可以） | 无 |
+| `--tls-cert <PATH>` / `--tls-key <PATH>` | `--tls file` 时的证书/私钥 PEM 路径 | 无 |
+| `--acme` | 安装 `acme.sh` 用于 ACME 证书申请与续签 | 关闭 |
+| `--protocols <LIST>` | 预创建节点协议（逗号分隔，如 `vless,hysteria2` 或 `none`） | 首次安装交互询问 |
+| `--enable-ipv6` | 为预创建协议统一额外创建同协议 IPv6 节点 | 首次安装交互询问一次 |
+| `--non-interactive` | 跳过交互提示，适合自动化脚本 | 关闭 |
 | `--proxy <URL>` | 安装过程使用的下载代理 | 无 |
 | `--mirror <URL>` | GitHub 下载镜像前缀 | 无 |
 
-### Docker 部署（可选）
+重复执行安装脚本即可平滑升级，自动保留已有端口、路径、密码、节点和证书。
 
-适合已有 Docker 环境的服务器（支持 `linux/amd64` 与 `linux/arm64`）：
+> **面板 HTTPS**：面板原生支持 TLS，不需要为了 HTTPS 额外跑反向代理（小内存 VPS 友好）。首次安装默认自签 HTTPS（浏览器会警告一次）；有域名可用 `--tls-domain example.com` 让自签证书带域名，或用 `--tls file --tls-cert fullchain.pem --tls-key privkey.pem` 挂正式证书。已有反代的机器用 `--tls off` 保持明文 HTTP。
+
+### 命令行管理 `concord-server`
+
+```bash
+concord-server info            # 查看面板地址、安全路径、登录密码与运行状态
+concord-server status          # 查看 systemd 状态与内存占用
+concord-server restart         # 重启服务
+concord-server logs            # 查看实时日志
+concord-server reset-secret    # 重置面板密码
+concord-server upgrade-core    # 仅原地升级持久化目录中的 Concord 核心
+concord-server upgrade         # 升级面板与运行时
+concord-server uninstall       # 卸载程序（加 --purge 同时清除数据）
+```
+
+---
+
+## Docker 部署（可选）
+
+适合已有 Docker 环境的服务器（基于 `alpine:3.21`，多架构 `linux/amd64` & `linux/arm64`）：
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/LastNever/concord-server/main/docker-compose.yml
@@ -188,9 +179,13 @@ curl -fsSLO https://raw.githubusercontent.com/LastNever/concord-server/main/dock
 docker compose up -d
 ```
 
-镜像地址：`ghcr.io/lastnever/concord-server:latest`。核心持久化在挂载卷 `./data/bin/` 中，后续在面板内即可在线更新核心，无需重拉镜像。
+镜像地址：`ghcr.io/lastnever/concord-server:latest`（Concord 核心持久化在挂载卷 `./data/bin/` 中，后续直接在面板内即可在线更新核心，无需重拉镜像）。
 
-</details>
+---
+
+## 友情链接
+
+- [LINUX DO](https://linux.do) — 新的理想型社区
 
 ---
 

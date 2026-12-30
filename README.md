@@ -134,11 +134,13 @@ concord-server uninstall      # 卸载程序（保留数据，加 --purge 彻底
 
 ### 卸载
 
+按需**二选一**执行（卸载会同时移除 `concord-server` 命令本身；若要连同数据一起清理，请直接加 `--purge`）：
+
 ```bash
 # 仅卸载程序与 systemd 服务（保留 /var/lib/concord-server 中的节点、配置与证书）
 sudo concord-server uninstall
 
-# 彻底卸载并清除所有配置、节点数据、证书与内核调优配置
+# 或：彻底卸载并清除所有配置、节点数据、证书与内核调优配置
 sudo concord-server uninstall --purge
 ```
 

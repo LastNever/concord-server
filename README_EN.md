@@ -128,11 +128,13 @@ concord-server uninstall      # Uninstall (keeps data; pass --purge to wipe ever
 
 ### Uninstall
 
+Choose **one** of the two commands below (uninstalling removes the `concord-server` CLI itself; pass `--purge` directly if you want to remove data too):
+
 ```bash
 # Remove binaries & systemd unit (preserves /var/lib/concord-server data & certificates)
 sudo concord-server uninstall
 
-# Completely remove binaries, config, node data, certificates & sysctl tuning
+# Or: completely remove binaries, config, node data, certificates & sysctl tuning
 sudo concord-server uninstall --purge
 ```
 

@@ -352,9 +352,18 @@ fn attach_tcp_security(m: &mut Mapping, inb: &Inbound) {
                 Value::Sequence(r.server_names.iter().map(|s| y_str(s.trim())).collect()),
             );
             if r.max_time_difference > 0 {
+                // Concord parses `max-time-difference` in microseconds (`Duration::from_micros`).
+                // Concord Server stores/configures it in milliseconds (default 60_000 ms = 60s),
+                // so convert sub-second values (< 1_000_000) to microseconds while preserving any
+                // value already specified in microseconds.
+                let max_time_diff_us = if r.max_time_difference < 1_000_000 {
+                    r.max_time_difference.saturating_mul(1000)
+                } else {
+                    r.max_time_difference
+                };
                 rm.insert(
                     y_str("max-time-difference"),
-                    Value::Number(r.max_time_difference.into()),
+                    Value::Number(max_time_diff_us.into()),
                 );
             }
             m.insert(y_str("reality-config"), Value::Mapping(rm));
@@ -1175,6 +1184,7 @@ mod tests {
         assert!(yaml.contains("type: vless"));
         assert!(yaml.contains("reality-config:"));
         assert!(yaml.contains("dest: www.apple.com:443"));
+        assert!(yaml.contains("max-time-difference: 60000000"));
         assert!(yaml.contains("xtls-rprx-vision"));
         assert!(yaml.contains("IP-CIDR,127.0.0.0/8,REJECT,no-resolve"));
         assert!(yaml.contains("MATCH,DIRECT"));

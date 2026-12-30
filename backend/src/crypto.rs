@@ -242,6 +242,12 @@ mod tests {
         assert_eq!(kp.short_id.len(), 16);
         let derived = derive_reality_public_key(&kp.private_key).unwrap();
         assert_eq!(derived, kp.public_key);
+
+        // RFC 7748 §6.1 vector (same vector used by concord-net/concord server_interop tests)
+        assert_eq!(
+            derive_reality_public_key("dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo").unwrap(),
+            "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+        );
     }
 
     #[test]

@@ -463,6 +463,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment=HOME=/root
 EnvironmentFile=${ENV_FILE}
 ExecStart=${BIN_DIR}/concord-serverd
 Restart=on-failure

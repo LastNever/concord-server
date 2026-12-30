@@ -76,13 +76,61 @@ pub struct LocalSyncCertRequest {
 
 pub struct CertManager {
     certs_dir: PathBuf,
+    acme_config_dir: PathBuf,
     store: Arc<Store>,
 }
 
 impl CertManager {
     pub fn new(certs_dir: PathBuf, store: Arc<Store>) -> Result<Self, String> {
         fs::create_dir_all(&certs_dir).map_err(|e| format!("create certs dir: {e}"))?;
-        Ok(Self { certs_dir, store })
+        let acme_config_dir = derive_acme_config_dir(&certs_dir);
+        Ok(Self {
+            certs_dir,
+            acme_config_dir,
+            store,
+        })
+    }
+
+    /// Build an `acme.sh` Command that keeps all ACME state/accounts/certs inside
+    /// `config_home` (default `<data_dir>/acme`) instead of falling back to `/.acme.sh`
+    /// when systemd launches `concord-serverd` without a `HOME` environment variable.
+    fn acme_command(acme_bin: &Path, config_home: &Path) -> Command {
+        let mut cmd = Command::new(acme_bin);
+        if let Some(home_dir) = acme_install_home(acme_bin) {
+            cmd.arg("--home").arg(home_dir);
+        }
+        cmd.arg("--config-home").arg(config_home);
+        #[cfg(unix)]
+        {
+            let empty_home = std::env::var_os("HOME")
+                .map(|v| v.is_empty())
+                .unwrap_or(true);
+            if empty_home {
+                cmd.env("HOME", "/root");
+            }
+        }
+        cmd
+    }
+
+    /// Locate the ACME config directory that holds an existing certificate for `domain`.
+    /// Prefers `<data_dir>/acme`, falling back to legacy `/.acme.sh` or `/root/.acme.sh`
+    /// so certificates issued before v0.6.7 keep renewing seamlessly.
+    fn resolve_existing_acme_config_home(&self, acme_bin: &Path, domain: &str) -> PathBuf {
+        let mut candidates = vec![self.acme_config_dir.clone()];
+        if let Some(home_dir) = acme_install_home(acme_bin) {
+            candidates.push(home_dir);
+        }
+        #[cfg(unix)]
+        {
+            candidates.push(PathBuf::from("/.acme.sh"));
+            candidates.push(PathBuf::from("/root/.acme.sh"));
+        }
+        for dir in candidates {
+            if acme_domain_exists_in(&dir, domain) {
+                return dir;
+            }
+        }
+        self.acme_config_dir.clone()
     }
 
     pub fn acme_sh_available(&self) -> Option<PathBuf> {
@@ -337,9 +385,13 @@ impl CertManager {
             }
         };
 
+        fs::create_dir_all(&self.acme_config_dir)
+            .map_err(|e| format!("create acme config dir: {e}"))?;
+        let config_home = &self.acme_config_dir;
+
         // Ensure acme.sh supports --cert-profile when issuing a short-lived IP certificate
         if is_ip {
-            let has_profile = Command::new(&acme_bin)
+            let has_profile = Self::acme_command(&acme_bin, config_home)
                 .arg("--help")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -353,7 +405,7 @@ impl CertManager {
             if !has_profile {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(30),
-                    Command::new(&acme_bin)
+                    Self::acme_command(&acme_bin, config_home)
                         .arg("--upgrade")
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
@@ -364,12 +416,12 @@ impl CertManager {
         }
 
         // Ensure CA server is configured
-        let mut reg = Command::new(&acme_bin);
+        let mut reg = Self::acme_command(&acme_bin, config_home);
         reg.arg("--set-default-ca").arg("--server").arg(ca);
         let _ = reg.output().await;
 
         if !req.email.trim().is_empty() {
-            let mut acc = Command::new(&acme_bin);
+            let mut acc = Self::acme_command(&acme_bin, config_home);
             acc.arg("--register-account")
                 .arg("-m")
                 .arg(req.email.trim())
@@ -378,7 +430,7 @@ impl CertManager {
             let _ = acc.output().await;
         }
 
-        let mut issue = Command::new(&acme_bin);
+        let mut issue = Self::acme_command(&acme_bin, config_home);
         issue
             .arg("--issue")
             .arg("-d")
@@ -442,7 +494,8 @@ impl CertManager {
 
         // Install cert as real regular files inside concord_dir/certs/<id>/
         let id = self.allocate_unique_id(&domain);
-        self.install_from_acme(&acme_bin, &domain, &id).await?;
+        self.install_from_acme(&acme_bin, config_home, &domain, &id)
+            .await?;
 
         let now = Utc::now();
         let meta = ManagedCert {
@@ -476,7 +529,10 @@ impl CertManager {
             self.ensure_http01_port_open().await;
         }
 
-        let mut cmd = Command::new(&acme_bin);
+        let config_home = self.resolve_existing_acme_config_home(&acme_bin, &meta.domain);
+        let _ = fs::create_dir_all(&config_home);
+
+        let mut cmd = Self::acme_command(&acme_bin, &config_home);
         cmd.arg("--renew")
             .arg("-d")
             .arg(&meta.domain)
@@ -505,7 +561,8 @@ impl CertManager {
             return Err(format!("acme.sh renew failed: {err_msg}"));
         }
 
-        self.install_from_acme(&acme_bin, &meta.domain, &key).await?;
+        self.install_from_acme(&acme_bin, &config_home, &meta.domain, &key)
+            .await?;
 
         let updated = self.store.update(|d| {
             if let Some(c) = d.certs.iter_mut().find(|c| c.storage_key() == key) {
@@ -600,7 +657,13 @@ impl CertManager {
         });
     }
 
-    async fn install_from_acme(&self, acme_bin: &Path, domain: &str, key: &str) -> Result<(), String> {
+    async fn install_from_acme(
+        &self,
+        acme_bin: &Path,
+        config_home: &Path,
+        domain: &str,
+        key: &str,
+    ) -> Result<(), String> {
         let dir = self.cert_dir(key);
         fs::create_dir_all(&dir).map_err(|e| format!("create cert domain dir: {e}"))?;
 
@@ -609,7 +672,7 @@ impl CertManager {
         let final_cert = dir.join("fullchain.pem");
         let final_key = dir.join("privkey.pem");
 
-        let out = Command::new(acme_bin)
+        let out = Self::acme_command(acme_bin, config_home)
             .arg("--install-cert")
             .arg("-d")
             .arg(domain)
@@ -853,6 +916,37 @@ pub fn sanitize_cert_key(raw: &str) -> Result<String, String> {
     sanitize_domain(raw)
 }
 
+fn derive_acme_config_dir(certs_dir: &Path) -> PathBuf {
+    if certs_dir.file_name().and_then(|s| s.to_str()) == Some("certs") {
+        if let Some(parent) = certs_dir.parent() {
+            if parent.file_name().and_then(|s| s.to_str()) == Some("concord") {
+                if let Some(data_dir) = parent.parent() {
+                    return data_dir.join("acme");
+                }
+            }
+            return parent.join("acme");
+        }
+    }
+    certs_dir.join(".acme")
+}
+
+fn acme_install_home(acme_bin: &Path) -> Option<PathBuf> {
+    let parent = acme_bin.parent()?;
+    if parent.join("dnsapi").is_dir()
+        || parent
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.contains("acme.sh"))
+    {
+        return Some(parent.to_path_buf());
+    }
+    None
+}
+
+fn acme_domain_exists_in(config_home: &Path, domain: &str) -> bool {
+    config_home.join(format!("{domain}_ecc")).is_dir() || config_home.join(domain).is_dir()
+}
+
 fn find_acme_sh() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = vec![
         PathBuf::from("/root/.acme.sh/acme.sh"),
@@ -1021,5 +1115,22 @@ mod tests {
             ..fresh_ip_cert
         };
         assert!(cert_needs_renewal(&expiring_domain_cert, now.timestamp()));
+    }
+
+    #[test]
+    fn test_acme_config_dir_derivation() {
+        assert_eq!(
+            derive_acme_config_dir(Path::new("/var/lib/concord-server/concord/certs")),
+            PathBuf::from("/var/lib/concord-server/acme")
+        );
+        assert_eq!(
+            derive_acme_config_dir(Path::new("/tmp/custom/certs")),
+            PathBuf::from("/tmp/custom/acme")
+        );
+        assert_eq!(
+            acme_install_home(Path::new("/root/.acme.sh/acme.sh")),
+            Some(PathBuf::from("/root/.acme.sh"))
+        );
+        assert_eq!(acme_install_home(Path::new("/usr/local/bin/acme.sh")), None);
     }
 }

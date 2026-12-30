@@ -562,6 +562,21 @@ pub fn sync_inbound_firewall(
     res
 }
 
+/// Ensure a single TCP port is open in the active host firewall (ufw / firewalld / iptables).
+/// Returns `Ok(Some(backend))` when a firewall rule was applied, or `Ok(None)` if no firewall tool is active.
+pub fn ensure_host_tcp_port_open(port: u16) -> Result<Option<String>, String> {
+    let backend = detect_firewall_backend();
+    if backend == "none" {
+        return Ok(None);
+    }
+    let port_str = port.to_string();
+    open_host_port(backend, "tcp", &port_str)?;
+    if backend == "iptables" {
+        persist_iptables_if_available();
+    }
+    Ok(Some(backend.to_string()))
+}
+
 fn is_public_listen(listen: &str) -> bool {
     let l = listen.trim();
     l != "127.0.0.1" && l != "::1" && l != "localhost"

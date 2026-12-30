@@ -24,6 +24,9 @@
   <p>
     <a href="README.md">简体中文</a> · <strong>English</strong> · Companion Client: <a href="https://github.com/LastNever/concord-client">concord-client</a>
   </p>
+
+  <br />
+  <img src="docs/screenshots/dashboard-en.png" alt="Concord Server Dashboard" width="960" />
 </div>
 
 ---
@@ -42,7 +45,7 @@ On a fresh install, everything is configured automatically:
 - **Ready to connect**: Pre-creates 6 popular nodes (`VLESS Reality`, `Hysteria2`, `TUIC v5`, `AnyTLS`, `Shadowsocks 2022`, `NaiveProxy`)*
 - **Tuned by default**: Enables BBR + fq and safe QUIC UDP buffer tuning automatically
 - **Secure out of the box**: Random secret URL path, 20-character password, automatic host firewall rules, and native HTTPS
-- **Works with or without a domain**: If TCP `80` is free on a fresh install, it automatically tries to issue a free **Let's Encrypt short-lived IP certificate** (trusted browser lock + encrypted online subscriptions); otherwise it smoothly falls back to self-signed HTTPS
+- **Works with or without a domain**: With `--acme`, the installer installs `acme.sh` & `socat`, opens host firewall TCP `80` automatically, and tries to issue a free **Let's Encrypt short-lived IP certificate** on fresh installs (trusted browser lock + encrypted online subscriptions); otherwise it smoothly falls back to self-signed HTTPS
 
 > \* If the current Concord core release does not yet support a protocol (e.g., NaiveProxy), it is created disabled so all other nodes run smoothly—just update the core from the panel later and toggle it on.
 >
@@ -84,6 +87,14 @@ Most proxy panels are built for multi-tenant billing and feel heavy on a small V
 
 ---
 
+## Screenshots
+
+| Inbound Nodes (Presets · QR · Auto Firewall) | Multi-Cert Management (IP / Domain / Local Sync · One-Click Apply) |
+| :---: | :---: |
+| <img src="docs/screenshots/inbounds-en.png" alt="Inbound Nodes Management" /> | <img src="docs/screenshots/certs-en.png" alt="Certificates Management" /> |
+
+---
+
 ## Switch Certificates in One Click (No Reinstall)
 
 Pick the certificate that matches your setup and hit **Apply**—panel HTTPS and TLS nodes switch together:
@@ -112,6 +123,24 @@ concord-server reset-secret   # Rotate panel password
 concord-server upgrade-core   # Upgrade Concord core in place
 concord-server upgrade        # Upgrade panel
 concord-server logs           # Tail live logs
+concord-server uninstall      # Uninstall (keeps data; pass --purge to wipe everything)
+```
+
+### Uninstall
+
+```bash
+# Remove binaries & systemd unit (preserves /var/lib/concord-server data & certificates)
+sudo concord-server uninstall
+
+# Completely remove binaries, config, node data, certificates & sysctl tuning
+sudo concord-server uninstall --purge
+```
+
+Or run the uninstall script directly if the CLI helper is not present:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LastNever/concord-server/main/scripts/uninstall.sh | \
+  sudo bash -s -- --purge
 ```
 
 ---
@@ -131,7 +160,7 @@ concord-server logs           # Tail live logs
 | `--data-dir <DIR>` | Persistent data, certs & core directory | `/var/lib/concord-server` |
 | `--bbr` / `--no-bbr` | Enable / skip BBR + fq + QUIC UDP buffer tuning | On |
 | `--swap` | Create a 512MB `/swapfile` when no swap exists | Off |
-| `--acme` | Install `acme.sh` (auto-tries free IP cert on fresh install when port 80 is free) | Off |
+| `--acme` | Install `acme.sh` & `socat` and open host firewall TCP `80` (auto-tries free IP cert on fresh install) | Off |
 | `--tls <MODE>` | Panel HTTPS: `self-signed`, `file`, or `cert` | `self-signed` (preserved on upgrade) |
 | `--tls-domain <DOMAIN>` | Optional domain for self-signed cert | None |
 | `--tls-cert <PATH>` / `--tls-key <PATH>` | PEM paths for `--tls file` | None |

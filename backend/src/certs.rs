@@ -289,6 +289,24 @@ impl CertManager {
         Ok((self.build_view(meta), false))
     }
 
+    async fn ensure_http01_port_open(&self) {
+        if !self.store.snapshot().settings.auto_manage_firewall {
+            return;
+        }
+        match tokio::task::spawn_blocking(|| crate::sysinfo::ensure_host_tcp_port_open(80)).await {
+            Ok(Ok(Some(backend))) => {
+                info!("auto-opened host firewall TCP 80 via {backend} for ACME HTTP-01");
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => {
+                warn!("failed to auto-open host firewall TCP 80 for ACME HTTP-01: {e}");
+            }
+            Err(e) => {
+                warn!("host firewall task failed for TCP 80: {e}");
+            }
+        }
+    }
+
     pub async fn issue_acme(&self, req: IssueAcmeRequest) -> Result<CertView, String> {
         let domain = sanitize_domain(&req.domain)?;
         let is_ip = is_ip_literal(&domain);
@@ -392,6 +410,7 @@ impl CertManager {
             if domain.starts_with("*.") {
                 return Err("wildcard certificates require DNS-01 mode (acme-dns)".into());
             }
+            self.ensure_http01_port_open().await;
             issue.arg("--standalone");
             "acme-http".to_string()
         };
@@ -452,6 +471,10 @@ impl CertManager {
         }
         let acme_bin = find_acme_sh()
             .ok_or_else(|| "acme.sh is not installed on this server".to_string())?;
+
+        if meta.provider == "acme-http" {
+            self.ensure_http01_port_open().await;
+        }
 
         let mut cmd = Command::new(&acme_bin);
         cmd.arg("--renew")

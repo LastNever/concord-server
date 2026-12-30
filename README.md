@@ -24,6 +24,9 @@
   <p>
     <strong>简体中文</strong> · <a href="README_EN.md">English</a> · 配套客户端：<a href="https://github.com/LastNever/concord-client">concord-client</a>
   </p>
+
+  <br />
+  <img src="docs/screenshots/dashboard.png" alt="Concord Server 仪表盘" width="960" />
 </div>
 
 ---
@@ -42,7 +45,7 @@ curl -fsSL https://raw.githubusercontent.com/LastNever/concord-server/main/scrip
 - **即刻开连**：默认预建 6 个常用节点（VLESS Reality / Hysteria2 / TUIC v5 / AnyTLS / Shadowsocks 2022 / NaiveProxy）*
 - **默认加速**：自动开启 BBR + fq 与 QUIC UDP 缓冲区调优（按内存自动设安全上限）
 - **安全就绪**：自动生成随机隐藏路径与 20 位强密码，自动放行本机防火墙，默认启用 HTTPS
-- **有无域名都省心**：无域名且 `TCP 80` 端口可用时自动尝试申请免费 **Let's Encrypt 纯 IP 正式证书**，直接浏览器绿锁 + 加密在线订阅；端口不可用时自动回退自签 HTTPS
+- **有无域名都省心**：加 `--acme` 会自动安装 `acme.sh` 与 `socat` 并放行本机防火墙 `TCP 80`；无域名且 80 端口公网可达时自动尝试申请免费 **Let's Encrypt 纯 IP 正式证书**，直接浏览器绿锁 + 加密在线订阅，否则自动回退自签 HTTPS
 
 > \* 若当前 Concord 核心版本暂未发布某协议支持（如 NaiveProxy），安装脚本会自动将其设为停用，不影响其他节点；后续在面板一键更新核心即可启用。
 >
@@ -90,6 +93,14 @@ curl -fsSL https://raw.githubusercontent.com/LastNever/concord-server/main/scrip
 
 ---
 
+## 界面预览
+
+| 入站节点管理（一键模板 · 二维码 · 防火墙同步） | 多证书管理（纯 IP / 域名 / 本机同步 · 一键应用） |
+| :---: | :---: |
+| <img src="docs/screenshots/inbounds.png" alt="入站节点管理" /> | <img src="docs/screenshots/certs.png" alt="证书与续期管理" /> |
+
+---
+
 ## 证书一键切换（装完随时换，无需重装）
 
 不需要折腾复杂配置，按你的实际情况选一张证书点「一键应用」，面板 HTTPS 与节点证书就全部同步完成：
@@ -118,6 +129,24 @@ concord-server reset-secret   # 重置面板登录密码
 concord-server upgrade-core   # 原地升级 Concord 核心
 concord-server upgrade        # 升级面板
 concord-server logs           # 查看实时日志
+concord-server uninstall      # 卸载程序（保留数据，加 --purge 彻底清除）
+```
+
+### 卸载
+
+```bash
+# 仅卸载程序与 systemd 服务（保留 /var/lib/concord-server 中的节点、配置与证书）
+sudo concord-server uninstall
+
+# 彻底卸载并清除所有配置、节点数据、证书与内核调优配置
+sudo concord-server uninstall --purge
+```
+
+如果本机未安装命令行助手，也可以直接远程执行卸载脚本：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LastNever/concord-server/main/scripts/uninstall.sh | \
+  sudo bash -s -- --purge
 ```
 
 ---
@@ -137,7 +166,7 @@ concord-server logs           # 查看实时日志
 | `--data-dir <DIR>` | 数据、证书与核心持久化目录 | `/var/lib/concord-server` |
 | `--bbr` / `--no-bbr` | 开启 / 跳过 BBR + fq + QUIC UDP 缓冲区调优 | 默认开启 |
 | `--swap` | 无 Swap 时自动创建 512MB `/swapfile` | 关闭 |
-| `--acme` | 安装 `acme.sh` 用于证书申请与自动续期（新装且 80 空闲时自动尝试纯 IP 证书） | 关闭 |
+| `--acme` | 安装 `acme.sh` 与 `socat`，自动放行本机防火墙 `TCP 80`（新装且 80 可达时自动尝试纯 IP 证书） | 关闭 |
 | `--tls <MODE>` | 面板 HTTPS：`self-signed`（自签）、`file`（自备 PEM）、`cert`（使用已管理证书） | 首次安装 `self-signed`，升级保留 |
 | `--tls-domain <DOMAIN>` | 自签证书域名（可选） | 无 |
 | `--tls-cert <PATH>` / `--tls-key <PATH>` | `--tls file` 时的证书与私钥路径 | 无 |

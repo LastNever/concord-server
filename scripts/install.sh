@@ -377,6 +377,29 @@ fi
 
 # Optional lightweight acme.sh installation
 if [[ "$INSTALL_ACME" -eq 1 ]]; then
+  if ! command -v socat >/dev/null 2>&1; then
+    info "Installing socat (required by acme.sh standalone HTTP-01 on port 80)..."
+    if command -v apt-get >/dev/null 2>&1; then
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq socat >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y -q socat >/dev/null 2>&1 || true
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y -q socat >/dev/null 2>&1 || true
+    elif command -v apk >/dev/null 2>&1; then
+      apk add --no-cache -q socat >/dev/null 2>&1 || true
+    elif command -v pacman >/dev/null 2>&1; then
+      pacman -Sy --noconfirm --needed socat >/dev/null 2>&1 || true
+    elif command -v zypper >/dev/null 2>&1; then
+      zypper --non-interactive install -y socat >/dev/null 2>&1 || true
+    fi
+    if command -v socat >/dev/null 2>&1; then
+      ok "socat installed."
+    else
+      warn "socat could not be installed automatically; install socat manually if HTTP-01 certificate issuance fails."
+    fi
+  fi
+
   if [[ ! -x /root/.acme.sh/acme.sh ]]; then
     info "Installing acme.sh (lightweight ACME client for TLS auto-renewal)..."
     if curl "${CURL_ARGS[@]}" https://get.acme.sh | HOME=/root sh -s email=concord@localhost; then
@@ -389,24 +412,44 @@ if [[ "$INSTALL_ACME" -eq 1 ]]; then
   fi
 fi
 
-# Auto-open panel port in host firewall when binding publicly
-PANEL_FW_MSG=""
-if [[ "$BIND_HOST" != "127.0.0.1" && "$BIND_HOST" != "::1" && "$BIND_HOST" != "localhost" ]]; then
+# Auto-open panel port (and TCP 80 when --acme is enabled) in host firewall
+FW_BACKEND=""
+FW_OPENED_PORTS=()
+open_host_tcp_port() {
+  local port="$1"
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-    ufw allow "${WEB_PORT}/tcp" >/dev/null 2>&1 && PANEL_FW_MSG="ufw (${WEB_PORT}/tcp)"
+    if ufw allow "${port}/tcp" >/dev/null 2>&1; then
+      FW_BACKEND="ufw"
+      FW_OPENED_PORTS+=("${port}/tcp")
+    fi
   elif command -v firewall-cmd >/dev/null 2>&1 && [[ "$(firewall-cmd --state 2>/dev/null || true)" == "running" ]]; then
-    firewall-cmd --add-port="${WEB_PORT}/tcp" >/dev/null 2>&1 || true
-    firewall-cmd --permanent --add-port="${WEB_PORT}/tcp" >/dev/null 2>&1 && PANEL_FW_MSG="firewalld (${WEB_PORT}/tcp)"
+    firewall-cmd --add-port="${port}/tcp" >/dev/null 2>&1 || true
+    if firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1; then
+      FW_BACKEND="firewalld"
+      FW_OPENED_PORTS+=("${port}/tcp")
+    fi
   elif command -v iptables >/dev/null 2>&1; then
     for ipt in iptables ip6tables; do
       command -v "$ipt" >/dev/null 2>&1 || continue
-      if ! "$ipt" -C INPUT -p tcp --dport "$WEB_PORT" -j ACCEPT 2>/dev/null; then
-        "$ipt" -I INPUT 1 -p tcp --dport "$WEB_PORT" -j ACCEPT 2>/dev/null || true
+      if ! "$ipt" -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null; then
+        "$ipt" -I INPUT 1 -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
       fi
     done
     command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save >/dev/null 2>&1 || true
-    PANEL_FW_MSG="iptables (${WEB_PORT}/tcp)"
+    FW_BACKEND="iptables"
+    FW_OPENED_PORTS+=("${port}/tcp")
   fi
+}
+
+PANEL_FW_MSG=""
+if [[ "$BIND_HOST" != "127.0.0.1" && "$BIND_HOST" != "::1" && "$BIND_HOST" != "localhost" ]]; then
+  open_host_tcp_port "$WEB_PORT"
+fi
+if [[ "$INSTALL_ACME" -eq 1 && "$WEB_PORT" != "80" ]]; then
+  open_host_tcp_port 80
+fi
+if [[ -n "$FW_BACKEND" && "${#FW_OPENED_PORTS[@]}" -gt 0 ]]; then
+  PANEL_FW_MSG="${FW_BACKEND} ($(printf '%s, ' "${FW_OPENED_PORTS[@]}" | sed 's/, $//'))"
 fi
 
 # Install hardened systemd unit with 512MB VPS memory guardrails
@@ -687,10 +730,13 @@ if [[ "$NO_START" -eq 0 && "$HAS_SYSTEMD" -eq 1 && "$IS_UPGRADE" -eq 0 && "$INST
   info "Port 80 is free; attempting free Let's Encrypt IP certificate for ${PUBLIC_IP} (timeout 30s) / 检测到 80 端口空闲，尝试为 ${PUBLIC_IP} 自动申请免费 Let's Encrypt 纯 IP 正式证书..."
   PANEL_SCHEME="https"
   API_BASE="${PANEL_SCHEME}://127.0.0.1:${WEB_PORT}${BASE_PATH}"
-  if curl -kfsS --max-time 35 -X POST "${API_BASE}/api/certs/acme" \
+  ACME_RESP_FILE="${TMP_DIR}/acme_ip_resp.json"
+  ACME_ERR_FILE="${TMP_DIR}/acme_ip_err.txt"
+  ACME_HTTP_CODE="$(curl -ksS --max-time 35 -o "$ACME_RESP_FILE" -w '%{http_code}' -X POST "${API_BASE}/api/certs/acme" \
     -H "Authorization: Bearer ${SECRET_DISPLAY}" \
     -H "Content-Type: application/json" \
-    -d "{\"domain\":\"${PUBLIC_IP}\",\"mode\":\"acme-http\",\"ca\":\"letsencrypt\",\"autoRenew\":true,\"timeoutSecs\":30}" >/dev/null 2>&1; then
+    -d "{\"domain\":\"${PUBLIC_IP}\",\"mode\":\"acme-http\",\"ca\":\"letsencrypt\",\"autoRenew\":true,\"timeoutSecs\":30}" 2>"$ACME_ERR_FILE" || echo "000")"
+  if [[ "$ACME_HTTP_CODE" == 2* ]]; then
     if curl -kfsS --max-time 15 -X POST "${API_BASE}/api/certs/${PUBLIC_IP}/apply" \
       -H "Authorization: Bearer ${SECRET_DISPLAY}" \
       -H "Content-Type: application/json" \
@@ -698,9 +744,14 @@ if [[ "$NO_START" -eq 0 && "$HAS_SYSTEMD" -eq 1 && "$IS_UPGRADE" -eq 0 && "$INST
       IP_CERT_ISSUED=1
       PANEL_TLS="cert"
       ok "Let's Encrypt IP certificate issued & applied for ${PUBLIC_IP} (auto-renews every ~4 days) / 已自动签发并应用纯 IP 正式证书（绿锁 HTTPS + 在线加密订阅就绪，自动续期）！"
+    else
+      warn "Issued Let's Encrypt IP cert for ${PUBLIC_IP}, but auto-apply failed. Run 'concord-server cert apply ${PUBLIC_IP}' / 证书已签发但自动应用失败，可执行 concord-server cert apply ${PUBLIC_IP}。"
     fi
   else
-    warn "Could not issue Let's Encrypt IP cert (TCP 80 may be blocked by cloud firewall); kept self-signed HTTPS. Open TCP 80 and run 'concord-server tls ip', or enable HTTP subscription fallback in panel / 80 端口公网不可达，已保留自签 HTTPS；放行云防火墙 80 后执行 concord-server tls ip 即可换正式 IP 证书，或在面板开启 HTTP 订阅兜底。"
+    ACME_REASON="$(tr '\r\n' ' ' < "$ACME_RESP_FILE" 2>/dev/null | head -c 260 || true)"
+    [[ -z "$ACME_REASON" ]] && ACME_REASON="$(tr '\r\n' ' ' < "$ACME_ERR_FILE" 2>/dev/null | head -c 260 || true)"
+    warn "Could not issue Let's Encrypt IP cert (HTTP ${ACME_HTTP_CODE}${ACME_REASON:+: ${ACME_REASON}})"
+    warn "Kept self-signed HTTPS. Host firewall TCP 80 was opened automatically; if your cloud firewall blocks TCP 80, open it there and run 'concord-server tls ip', or enable HTTP subscription fallback in panel / 已保留自签 HTTPS；本机防火墙 80 端口已自动放行，若云安全组拦截 80，在云控制台放行后执行 concord-server tls ip 即可换正式 IP 证书，或在面板开启 HTTP 订阅兜底。"
   fi
 fi
 
@@ -714,10 +765,10 @@ if [[ "$IP_CERT_ISSUED" -eq 1 ]]; then
 elif [[ "$PANEL_TLS" == "self-signed" ]]; then
   echo "  TLS Note  / 证书提示   : Self-signed HTTPS — open via the pure IP URL above (NOT a domain with HSTS) and accept the browser warning once / 当前为自签 HTTPS（无域名兜底），请直接用上方纯 IP 打开（不要用开了 HSTS 的域名），浏览器点“高级→继续前往”即可。"
 fi
+[[ -n "$PANEL_FW_MSG" ]] && echo "  Firewall  / 本机防火墙 : Opened ${PANEL_FW_MSG} automatically / 已自动放行"
 if [[ "$BIND_HOST" == "127.0.0.1" ]]; then
   echo "  SSH Tunnel / SSH 隧道  : ssh -N -L ${WEB_PORT}:127.0.0.1:${WEB_PORT} root@${PUBLIC_IP}"
 else
-  [[ -n "$PANEL_FW_MSG" ]] && echo "  Firewall  / 本机防火墙 : Opened ${PANEL_FW_MSG} automatically / 已自动放行"
   echo "  Cloud Note / 云防火墙  : On Oracle OCI / AWS / Aliyun / Tencent Cloud, also allow TCP ${WEB_PORT} and node ports in Security List / 如用甲骨文/阿里云/腾讯云/AWS，请在云安全组同步放行端口。"
 fi
 echo "  Secret    / 登录密码   : ${SECRET_DISPLAY}"
